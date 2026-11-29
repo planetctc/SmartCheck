@@ -3,9 +3,15 @@
 const { execFile } = require('child_process');
 const { L } = require('../renderer/i18n');
 
-const PS_SCRIPT = String.raw`
+// P1: the hardware itself (CPU, memory, board, graphics card, Windows, activation, battery capacity) is read once per
+// run and kept; the activation query alone takes seconds. Only the sensors (ACPI zones, nvidia-smi, battery charge)
+// are read on every scan. Settings > "重新读取硬件资料" reads everything again.
+const PS_HEAD = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 function One($cls, $ns) { if ($ns) { Get-CimInstance -Namespace $ns -ClassName $cls } else { Get-CimInstance -ClassName $cls } }
+$out = [ordered]@{}
+`;
+const PS_STATIC = String.raw`
 $cs   = One Win32_ComputerSystem
 $os   = One Win32_OperatingSystem
 $bb   = One Win32_BaseBoard
@@ -14,28 +20,33 @@ $cpu  = @(One Win32_Processor)
 $mem  = @(One Win32_PhysicalMemory)
 $gpu  = @(One Win32_VideoController)
 $lic  = Get-CimInstance -ClassName SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | Select-Object -First 1
-$bat  = @(One Win32_Battery)
+$sbat = @(One Win32_Battery)
 $full = @(One BatteryFullChargedCapacity 'root\wmi')
 $dsgn = @(One BatteryStaticData 'root\wmi')
 $cyc  = @(One BatteryCycleCount 'root\wmi')
+$out.computer = [pscustomobject]@{ manufacturer = $cs.Manufacturer; model = $cs.Model; name = $cs.Name }
+$out.os = [pscustomobject]@{ caption = $os.Caption; version = $os.Version; build = $os.BuildNumber; arch = $os.OSArchitecture }
+$out.board = [pscustomobject]@{ manufacturer = $bb.Manufacturer; product = $bb.Product; bios = $bios.SMBIOSBIOSVersion; biosDate = if ($bios.ReleaseDate) { $bios.ReleaseDate.ToString('yyyy-MM-dd') } else { $null } }
+$out.cpu = @($cpu | ForEach-Object { [pscustomobject]@{ name = $_.Name.Trim(); cores = $_.NumberOfCores; threads = $_.NumberOfLogicalProcessors; mhz = $_.MaxClockSpeed } })
+$out.memory = @($mem | ForEach-Object { [pscustomobject]@{ slot = $_.DeviceLocator; bytes = [uint64]$_.Capacity; mhz = $_.ConfiguredClockSpeed; maker = $_.Manufacturer; part = ($_.PartNumber -as [string]).Trim() } })
+$out.gpu = @($gpu | ForEach-Object { [pscustomobject]@{ name = $_.Name; driver = $_.DriverVersion } })
+$out.activation = if ($lic) { [pscustomobject]@{ status = [int]$lic.LicenseStatus; name = $lic.Name; channel = $lic.ProductKeyChannel } } else { $null }
+$out.battery = if ($sbat.Count -gt 0) { [pscustomobject]@{ design = ($dsgn | Measure-Object DesignedCapacity -Sum).Sum; full = ($full | Measure-Object FullChargedCapacity -Sum).Sum; cycles = ($cyc | Measure-Object CycleCount -Maximum).Maximum } } else { $null }
+`;
+const PS_SENSORS = String.raw`
+$bat  = @(One Win32_Battery)
 # Sensors readable without a driver: ACPI thermal zones (board/CPU area, not exact core temperature) and NVIDIA cards.
 $tz   = @(One Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object { [pscustomobject]@{ name = $_.Name; c = [math]::Round($_.HighPrecisionTemperature / 10 - 273.15, 1) } })
 $smi  = (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue).Source
 if (-not $smi) { $p = "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe"; if (Test-Path $p) { $smi = $p } }
 $nv   = if ($smi) { @(& $smi --query-gpu=name,temperature.gpu,fan.speed,power.draw,clocks.gr,utilization.gpu --format=csv,noheader,nounits 2>$null) } else { @() }
-[pscustomobject]@{
-  computer = [pscustomobject]@{ manufacturer = $cs.Manufacturer; model = $cs.Model; name = $cs.Name }
-  os = [pscustomobject]@{ caption = $os.Caption; version = $os.Version; build = $os.BuildNumber; arch = $os.OSArchitecture }
-  board = [pscustomobject]@{ manufacturer = $bb.Manufacturer; product = $bb.Product; bios = $bios.SMBIOSBIOSVersion; biosDate = if ($bios.ReleaseDate) { $bios.ReleaseDate.ToString('yyyy-MM-dd') } else { $null } }
-  cpu = @($cpu | ForEach-Object { [pscustomobject]@{ name = $_.Name.Trim(); cores = $_.NumberOfCores; threads = $_.NumberOfLogicalProcessors; mhz = $_.MaxClockSpeed } })
-  memory = @($mem | ForEach-Object { [pscustomobject]@{ slot = $_.DeviceLocator; bytes = [uint64]$_.Capacity; mhz = $_.ConfiguredClockSpeed; maker = $_.Manufacturer; part = ($_.PartNumber -as [string]).Trim() } })
-  gpu = @($gpu | ForEach-Object { [pscustomobject]@{ name = $_.Name; driver = $_.DriverVersion } })
-  activation = if ($lic) { [pscustomobject]@{ status = [int]$lic.LicenseStatus; name = $lic.Name; channel = $lic.ProductKeyChannel } } else { $null }
-  battery = if ($bat.Count -gt 0) { [pscustomobject]@{ design = ($dsgn | Measure-Object DesignedCapacity -Sum).Sum; full = ($full | Measure-Object FullChargedCapacity -Sum).Sum; charge = $bat[0].EstimatedChargeRemaining; cycles = ($cyc | Measure-Object CycleCount -Maximum).Maximum } } else { $null }
-  thermal = $tz
-  nvsmi = $nv
-} | ConvertTo-Json -Depth 5 -Compress
+$out.charge = if ($bat.Count -gt 0) { $bat[0].EstimatedChargeRemaining } else { $null }
+$out.thermal = $tz
+$out.nvsmi = $nv
+$out | ConvertTo-Json -Depth 5 -Compress
 `;
+const psScript = (withStatic) => PS_HEAD + (withStatic ? PS_STATIC : '') + PS_SENSORS;
+const STATIC_KEYS = ['computer', 'os', 'board', 'cpu', 'memory', 'gpu', 'activation', 'battery'];
 
 const MOCK = {
   computer: { manufacturer: 'PLANET', model: 'Gaming PC', name: 'PLANET-PC-0123' },
@@ -107,21 +118,43 @@ function summarize(s) {
   };
 }
 
-function readSystemInfo({ mock } = {}) {
-  if (mock || process.platform !== 'win32') return Promise.resolve(summarize(MOCK));
+// The raw PowerShell answer, with one-item lists turned back into lists (ConvertTo-Json unwraps them).
+function runPs(script) {
   return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_SCRIPT],
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
       { windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
         try {
           const s = JSON.parse(stdout);
           for (const k of ['cpu', 'memory', 'gpu', 'thermal', 'nvsmi']) if (s[k] && !Array.isArray(s[k])) s[k] = [s[k]];
-          resolve(summarize(s));
-        } catch (e) {
-          resolve({ error: String(err || e) });
-        }
+          resolve(s);
+        } catch (e) { resolve({ error: String(err || e) }); }
       });
   });
 }
+
+// The static part of a full answer (kept for the run), and a full picture from the kept part plus fresh sensors.
+function staticOf(raw) {
+  const st = {};
+  for (const k of STATIC_KEYS) st[k] = raw[k] ?? null;
+  return st;
+}
+function combine(st, dyn) {
+  const battery = st.battery ? { ...st.battery, charge: dyn.charge ?? null } : null;
+  return { ...st, battery, thermal: dyn.thermal || [], nvsmi: dyn.nvsmi || [] };
+}
+
+let kept = null;   // static part of the last full read, for this run
+// opts.refresh: read the hardware again (Settings button). opts.run: replaces PowerShell (tests).
+async function readSystemInfo({ mock, refresh, run = runPs, platform = process.platform } = {}) {
+  if (mock || platform !== 'win32') return summarize(MOCK);
+  const full = refresh || !kept;
+  const raw = await run(psScript(full));
+  if (raw.error) return kept && !full ? summarize(combine(kept, {})) : { error: raw.error };
+  // A full read that found no CPU at all went wrong somewhere (WMI busy): show it, but try again next scan.
+  if (full) { const st = staticOf(raw); kept = st.cpu && st.cpu.length ? st : null; return summarize(combine(st, raw)); }
+  return summarize(combine(kept, raw));
+}
+function forgetSystemInfo() { kept = null; }
 
 // Combine driverless readings with LibreHardwareMonitor's: LHM wins for GPUs, and real CPU temperatures replace ACPI zones.
 function mergeSensors(base, lhm) {
@@ -131,4 +164,4 @@ function mergeSensors(base, lhm) {
   return [...lhm.map(x => ({ ...x, level: sensorLevel(x) })), ...keepBase];
 }
 
-module.exports = { readSystemInfo, sensorsOf, summarize, mergeSensors, sensorLevel };
+module.exports = { readSystemInfo, forgetSystemInfo, psScript, staticOf, combine, sensorsOf, summarize, mergeSensors, sensorLevel };

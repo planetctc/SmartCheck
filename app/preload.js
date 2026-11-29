@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('smartdisk', {
   setLicense: (key) => ipcRenderer.invoke('license:set', key),
   remoteTest: () => ipcRenderer.invoke('remote:test'),
   smartaccState: () => ipcRenderer.invoke('smartacc:state'),
+  refreshHardware: () => ipcRenderer.invoke('sysinfo:refresh'),
   installSensors: () => ipcRenderer.invoke('sensors:install'),
   liveSensors: (on) => ipcRenderer.invoke('sensors:live', on),
   onLiveSensors: (fn) => ipcRenderer.on('sensors:live', (_e, list) => fn(list)),

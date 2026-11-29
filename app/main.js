@@ -19,7 +19,7 @@ const { L } = I18N;
 app.setPath('userData', path.join(app.getPath('appData'), 'smartDisk'));
 // J4: Chromium stops drawing windows it thinks are covered; the GPU burn-in window must keep the card busy.
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
-const { readSystemInfo, mergeSensors, sensorLevel } = require('./core/sysinfo');
+const { readSystemInfo, forgetSystemInfo, mergeSensors, sensorLevel } = require('./core/sysinfo');
 const limits = require('./core/limits');
 const burnin = require('./core/burnin');
 const memtest = require('./core/memtest');
@@ -27,6 +27,7 @@ const battery = require('./core/battery');
 const sensors = require('./core/sensors');
 const disksafe = require('./core/disksafe');
 const { readJson, writeJsonSafe } = require('./core/jsonfile');
+const { fileCache } = require('./core/filecache');
 const secure = require('./core/secure');
 
 let win = null;
@@ -53,7 +54,7 @@ async function scanDisks() {
   const mock = process.env.SMARTDISK_MOCK === '1';
   const st = loadSettings(), sensOn = limits.featureOn(st, 'sensors'), lim = limits.limitsOf(st);
   const [disks, system, lhm, pawnio] = await Promise.all([scanDisksOnly(), readSystemInfo({ mock }),
-    mock || !sensOn ? null : sensors.read(sensorsPath()), mock || !sensOn ? false : sensors.pawnioInstalled()]);
+    mock || !sensOn ? null : readSensors(), mock || !sensOn ? false : sensors.pawnioInstalled()]);
   if (system && !system.error) {
     // Sensors turned off in Settings: nothing is read, shown or printed.
     system.sensors = sensOn ? mergeSensors(system.sensors, lhm).map(x => ({ ...x, level: sensorLevel(x, lim) })) : [];
@@ -62,6 +63,15 @@ async function scanDisks() {
   disks.system = system;
   lastScan = disks;
   return disks;
+}
+
+// P1: while the hardware page or a burn-in already reads the sensors every 2 s, use its latest reading instead of
+// starting a second reader (two LibreHardwareMonitor instances also disturb each other's readings).
+let lastLive = null;   // { raw, t }
+const LIVE_FRESH_MS = 5000;
+function readSensors() {
+  if ((liveProc || burn?.proc) && lastLive && Date.now() - lastLive.t < LIVE_FRESH_MS) return Promise.resolve(sensors.toSensors(lastLive.raw));
+  return sensors.read(sensorsPath());
 }
 
 // D4: a crash, freeze or power cut during a fake-capacity check or a benchmark leaves its test files behind
@@ -279,7 +289,7 @@ const DEFAULT_SETTINGS = {
 const settingsFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'settings.json');
 const oldSettingsFile = () => path.join(app.getPath('userData'), 'settings.json');   // before 0.6.1
 const OLD_EMAIL = 'planetctc@gmail.com';
-function loadSettings() {
+function readSettings() {
   try {
     // M6: a broken settings.json falls back to settings.json.bak (logged), not silently to the defaults.
     let saved = readJson(settingsFile(), null);
@@ -291,10 +301,18 @@ function loadSettings() {
     return s;
   } catch { I18N.setLang(DEFAULT_SETTINGS.lang); return { ...DEFAULT_SETTINGS }; }
 }
+// P2: kept in memory (see core/filecache); callers get a copy they may change.
+const settingsCache = fileCache(settingsFile, readSettings);
+function loadSettings() {
+  const s = settingsCache.get();
+  I18N.setLang(s.lang);
+  return { ...s };
+}
 function saveSettings(s) {
   const clean = {};
   for (const k of Object.keys(DEFAULT_SETTINGS)) clean[k] = String(s[k] ?? '').slice(0, k === 'smartaccPw' ? 2000 : 200);
   writeJsonSafe(settingsFile(), clean, 2);
+  settingsCache.set({ ...DEFAULT_SETTINGS, ...clean });
   I18N.setLang(clean.lang);
   return clean;
 }
@@ -668,7 +686,7 @@ async function monitorCheckOnce(manual) {
   let sens = [], sensOn = false;
   if (limits.featureOn(st, 'sensors') && !burn) {   // not during a burn-in: the test makes the PC hot on purpose
     sensOn = true;
-    try { sens = ((await sensors.read(sensorsPath())) || []).map(x => ({ ...x, level: sensorLevel(x, lim) })); } catch {}
+    try { sens = ((await readSensors()) || []).map(x => ({ ...x, level: sensorLevel(x, lim) })); } catch {}
   }
   const m = loadMonitor();
   // M1 / R1: no drives at all. The helper timed out without printing a single drive (a failing drive can hang every
@@ -812,6 +830,7 @@ ipcMain.handle('sensors:install', async () => {
 // values go to the window. During a burn-in the burn-in's own watcher feeds this too, so only one reader runs.
 let liveWanted = false, liveProc = null, liveMockT = null;
 function liveSend(raw) {
+  lastLive = { raw, t: Date.now() };
   if (!liveWanted || !win || win.isDestroyed()) return;
   const lim = limits.limitsOf(loadSettings());
   win.webContents.send('sensors:live', sensors.toSensors(raw).map(x => ({ ...x, level: sensorLevel(x, lim) })));
@@ -853,6 +872,8 @@ function liveStart() {
     p.on('exit', () => { if (liveProc === p) liveProc = null; });
   } catch { liveProc = null; }
 }
+// P1: Settings > "重新读取硬件资料" (after swapping a part or a Windows activation while smartCheck stays open).
+ipcMain.handle('sysinfo:refresh', () => { forgetSystemInfo(); return true; });   // the window scans again next
 ipcMain.handle('sensors:live', (_e, on) => { liveWanted = !!on; if (liveWanted) liveStart(); else liveStop(); return true; });
 ipcMain.handle('report:make', (_e, form) => makeReport(form || {}));
 ipcMain.handle('task:start', (_e, a) => startTask(['bench', 'capacity', 'erase'].includes(a?.kind) ? a.kind : 'scan',

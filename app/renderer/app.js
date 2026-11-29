@@ -1087,6 +1087,14 @@ $('#remoteTest').addEventListener('click', async () => {
   finally { $('#remoteTest').disabled = false; }
 });
 $('#setForm').addEventListener('input', waHint);
+// P1: hardware info is read once per run; this reads it again and scans.
+$('#hwRefresh').addEventListener('click', async () => {
+  const b = $('#hwRefresh'), msg = $('#hwRefreshMsg');
+  b.disabled = true; msg.textContent = L('正在读取…', 'Reading…');
+  try { await window.smartdisk.refreshHardware(); await scan(); msg.textContent = L('已重新读取。', 'Done.'); }
+  catch (err) { msg.textContent = L('读取失败：', 'Failed: ') + (err?.message || err); }
+  finally { b.disabled = false; }
+});
 $('#limReset').addEventListener('click', () => { const f = $('#setForm'); for (const [k, d] of Object.entries(LIM_DEFAULTS)) f.elements[k].value = d; });
 $('#setForm').addEventListener('submit', async (e) => {
   if (e.submitter?.value !== 'ok') return;
@@ -1178,7 +1186,7 @@ function renderBurn() {
         <div class="burn-stats">
           ${burnStat(L('CPU 最高', 'CPU max'), r.cpuMax != null ? `${r.cpuMax} °C` : '-', lv(r.cpuMax, cw, cb))}
           ${run.gpu ? burnStat(L('显卡最高', 'GPU max'), r.gpuMax != null ? `${r.gpuMax} °C` : '-', lv(r.gpuMax, gw, gb)) : ''}
-          ${run.gpu && r.vram ? burnStat(L('显存检测', 'VRAM check'), r.vram.errors ? L(`${r.vram.errors} 次错误`, `${r.vram.errors} errors`) : r.vram.rounds > 0 ? `${vramText(r.vram.testedMB)} · ${r.vram.rounds} ${L('轮', 'rounds')} · ${L('没错误', 'OK')}` : L('没有完成', 'not done'), r.vram.errors ? 'st-bad' : r.vram.rounds > 0 ? 'st-ok' : 'st-warn') : ''}
+          ${run.gpu && r.vram ? burnStat(L('显存检测（尽量占用约 70%）', 'VRAM check (about 70% where possible)'), r.vram.errors ? L(`${r.vram.errors} 次错误`, `${r.vram.errors} errors`) : r.vram.rounds > 0 ? `${vramText(r.vram.testedMB)} · ${r.vram.rounds} ${L('轮', 'rounds')} · ${L('没错误', 'OK')}` : L('没有完成', 'not done'), r.vram.errors ? 'st-bad' : r.vram.rounds > 0 ? 'st-ok' : 'st-warn') : ''}
           ${run.cpu === false ? burnStat(L('显卡负载', 'GPU load'), r.gpuLoadAvg != null ? `${r.gpuLoadAvg} %` : '-') : ''}
           ${run.cpu !== false ? burnStat(L('CPU 频率', 'CPU clock'), r.clockStart ? `${r.clockStart} → ${r.clockEnd || '-'} MHz` : '-', r.throttle ? 'st-warn' : '') : ''}
           ${run.cpu !== false ? burnStat(L('最高功耗', 'Max power'), r.cpuPowerMax != null ? `${r.cpuPowerMax} W` : '-') : ''}
@@ -1186,8 +1194,8 @@ function renderBurn() {
         ${r.reasons?.length ? `<ul class="reasons burn-reasons">${r.reasons.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : r.verdict === 'pass' ? `<div class="small st-ok">${L('温度正常，没有降频，过程中没有死机。', 'Temperatures normal, no throttling, no freeze.')}</div>` : ''}
         ${r.noTemp ? `<div class="small muted">${run.cpu === false ? L('没有读到显卡温度。', 'No GPU temperature was read.') : L('没有读到 CPU 温度：请在「硬件与温度」安装传感器驱动后再测。', 'No CPU temperature was read: install the sensor driver on the Hardware page and test again.')}</div>` : ''}
         ${burnChart(run.samples, run.gpu)}</div>` : '';
-    body = `<div class="small muted">${L('让 CPU（和显卡）满载一段时间，看散热够不够、会不会降频或死机。测显卡时也会检查显存有没有坏。测试中电脑会变热、风扇变大声，请不要同时做其他测试。',
-      'Runs the CPU (and graphics card) at full load to check cooling, throttling and stability. The PC gets hot and loud; do not run other tests at the same time.')}</div>
+    body = `<div class="small muted">${L('让 CPU（和显卡）满载一段时间，看散热够不够、会不会降频或死机。测显卡时也会检查显存（尽量占用约 70%，Windows 可能把一部分放到系统内存，所以不算测了全部显存）。测试中电脑会变热、风扇变大声，请不要同时做其他测试。',
+      'Runs the CPU (and graphics card) at full load to check cooling, throttling and stability. With the graphics card it also checks video memory (about 70% where possible; Windows may move part of it to system memory, so this is not a test of all VRAM). The PC gets hot and loud; do not run other tests at the same time.')}</div>
       <div class="burn-opts">
         <label>${L('时间', 'Duration')} <select id="burnMin">${[5, 10, 20, 30].map(m => `<option value="${m}"${m === 10 ? ' selected' : ''}>${m} ${L('分钟', 'min')}</option>`).join('')}</select></label>
         <label>${L('强度', 'Intensity')} <select id="burnLevel"><option value="high"${burnLevelPref() === 'high' ? ' selected' : ''}>${L('高强度（接近 Prime95）', 'High (like Prime95)')}</option><option value="std"${burnLevelPref() === 'std' ? ' selected' : ''}>${L('标准', 'Standard')}</option></select></label>

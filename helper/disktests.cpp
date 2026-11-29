@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <functional>
@@ -167,6 +168,22 @@ int runBench(int argc, char** argv) {
 // Surface scan (read-only)
 // =====================================================================
 
+// P3: SSDs (no seek penalty) are read with overlapped I/O, 4 MiB at a time, 4 reads in flight; NVMe drives were
+// several times slower than they can be at 1 MiB, one at a time. Hard disks keep plain 1 MiB reads one by one, so
+// the time of each read still shows a slow area exactly. Unknown drives count as hard disks.
+// SMARTCHECK_SCAN_MODE=hdd|ssd forces a mode (testing).
+static bool noSeekPenalty(HANDLE h) {
+    const char* force = getenv("SMARTCHECK_SCAN_MODE");
+    if (force && !strcmp(force, "ssd")) return true;
+    if (force && !strcmp(force, "hdd")) return false;
+    STORAGE_PROPERTY_QUERY q{};
+    q.PropertyId = StorageDeviceSeekPenaltyProperty;
+    q.QueryType = PropertyStandardQuery;
+    DEVICE_SEEK_PENALTY_DESCRIPTOR d{};
+    DWORD r = 0;
+    return DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &d, sizeof(d), &r, nullptr) && r >= sizeof(d) && !d.IncursSeekPenalty;
+}
+
 int runScan(int argc, char** argv) {
     if (argc < 3) { emit("{\"type\":\"error\",\"message\":\"usage: scan <diskIndex>\"}"); return 1; }
     int idx = atoi(argv[2]);
@@ -191,12 +208,32 @@ int runScan(int argc, char** argv) {
         sector = geo.Geometry.BytesPerSector;
 
     const uint64_t total = uint64_t(len.Length.QuadPart) / sector * sector;
-    const DWORD chunk = 1 << 20;
+    const DWORD MIB = 1 << 20;
     const int CELLS = 1000;
-    const double SLOW = 0.2, VERY_SLOW = 0.6;   // seconds per 1 MiB read
-    BYTE* buf = (BYTE*)VirtualAlloc(nullptr, chunk, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    const double SLOW = 0.2, VERY_SLOW = 0.6;   // seconds per 1 MiB read (scaled to the read size)
+    BYTE* buf = (BYTE*)VirtualAlloc(nullptr, MIB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);   // HDD reads and re-reads
 
-    emit("{\"type\":\"start\",\"size\":%llu,\"sector\":%lu,\"cells\":%d}", total, sector, CELLS);
+    // P3: second handle for the overlapped reads on an SSD (the first one stays synchronous for re-reading bad areas).
+    bool ssd = noSeekPenalty(h);
+    HANDLE ho = INVALID_HANDLE_VALUE;
+    const int SSD_QD = 4;
+    struct Slot { OVERLAPPED ov; HANDLE ev; BYTE* buf; uint64_t pos; DWORD n; double t; bool pending; DWORD err; };
+    Slot slots[SSD_QD] = {};
+    if (ssd) {
+        ho = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+        for (auto& sl : slots) {
+            if (ho == INVALID_HANDLE_VALUE) break;
+            sl.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            sl.buf = (BYTE*)VirtualAlloc(nullptr, 4 * MIB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!sl.ev || !sl.buf) { CloseHandle(ho); ho = INVALID_HANDLE_VALUE; }
+        }
+        if (ho == INVALID_HANDLE_VALUE) ssd = false;   // could not set it up: read like a hard disk
+    }
+    const DWORD chunk = ssd ? 4 * MIB : MIB;
+    const int QD = ssd ? SSD_QD : 1;
+    const double scale = double(chunk) / MIB;
+
+    emit("{\"type\":\"start\",\"size\":%llu,\"sector\":%lu,\"cells\":%d,\"mode\":\"%s\",\"chunk\":%lu,\"qd\":%d}", total, sector, CELLS, ssd ? "ssd" : "hdd", chunk, QD);
 
     std::vector<int> cell(CELLS, -1);
     std::vector<uint64_t> badLbas;
@@ -222,8 +259,8 @@ int runScan(int argc, char** argv) {
     // J6: a failed read is first checked for "the drive is gone" (USB box unplugged, drive dropped off the bus):
     // that is not millions of bad sectors. Otherwise the chunk is narrowed down 1 MiB -> 64 KiB -> 4 KiB -> sector
     // (good parts are skipped), with a time budget per chunk so a bad area cannot hang the scan for hours.
-    const double CHUNK_BUDGET = 20.0;           // seconds per 1 MiB chunk for re-reading a bad chunk
-    const int ALL_BAD_RUN = 64;                 // this many fully bad chunks in a row: skip 1 GiB as one bad area
+    const double CHUNK_BUDGET = 20.0 * scale;   // seconds per chunk (20 s per MiB) for re-reading a bad chunk
+    const int ALL_BAD_RUN = int(64 / scale);    // 64 MiB of fully bad chunks in a row: skip 1 GiB as one bad area
     const uint64_t SKIP = 1ull << 30;
     auto gone = [](DWORD e) {
         return e == ERROR_NO_SUCH_DEVICE || e == ERROR_DEVICE_NOT_CONNECTED || e == ERROR_NOT_READY ||
@@ -258,22 +295,93 @@ int runScan(int argc, char** argv) {
     auto cellOf = [&](uint64_t p) { return std::min(CELLS - 1, int((p * CELLS) / total)); };
     int allBadRun = 0;
 
-    while (pos < total) {
-        DWORD n = DWORD(total - pos < chunk ? total - pos : chunk);
-        DWORD got = 0;
-        double s = now();
-        bool ok = readAt(pos, n, got);
-        double dt = now() - s;
+    // Chunks come back in disk order: one read at a time on a hard disk, up to QD reads in flight on an SSD.
+    struct Chunk { uint64_t pos; DWORD n; bool ok; DWORD err; double dt; };
+    uint64_t nextPos = 0;   // next chunk to read (SSD: to queue)
+    int head = 0, queued = 0;
+    double lastDone = 0;
+    auto submit = [&]() {
+        while (ssd && queued < QD && nextPos < total) {
+            Slot& sl = slots[(head + queued) % QD];
+            sl.pos = nextPos;
+            sl.n = DWORD(std::min<uint64_t>(chunk, total - nextPos));
+            ZeroMemory(&sl.ov, sizeof(sl.ov));
+            sl.ov.Offset = DWORD(nextPos & 0xFFFFFFFFull);
+            sl.ov.OffsetHigh = DWORD(nextPos >> 32);
+            sl.ov.hEvent = sl.ev;
+            ResetEvent(sl.ev);
+            sl.t = now();
+            sl.pending = true; sl.err = 0;
+            if (!ReadFile(ho, sl.buf, sl.n, nullptr, &sl.ov)) {
+                DWORD e = GetLastError();
+                if (e != ERROR_IO_PENDING) { sl.pending = false; sl.err = e ? e : ERROR_READ_FAULT; }
+            }
+            nextPos += sl.n;
+            ++queued;
+        }
+    };
+    auto drain = [&]() {   // stop the reads in flight (a skipped dead area, the drive gone, the end)
+        if (!ssd || !queued) return;
+        CancelIoEx(ho, nullptr);
+        for (int i = 0; i < queued; ++i) { Slot& sl = slots[(head + i) % QD]; DWORD g = 0; if (sl.pending) GetOverlappedResult(ho, &sl.ov, &g, TRUE); }
+        head = 0; queued = 0;
+    };
+    auto take = [&](Chunk& c) -> bool {
+        if (!ssd) {
+            if (nextPos >= total) return false;
+            c.pos = nextPos; c.n = DWORD(std::min<uint64_t>(chunk, total - nextPos));
+            DWORD got = 0;
+            const double s = now();
+            c.ok = readAt(c.pos, c.n, got);
+            c.err = c.ok ? 0 : GetLastError();
+            c.dt = now() - s;
+            nextPos += c.n;
+            return true;
+        }
+        submit();
+        if (!queued) return false;
+        Slot& sl = slots[head];
+        c.pos = sl.pos; c.n = sl.n;
+        if (sl.pending) {
+            DWORD got = 0;
+            const BOOL r = GetOverlappedResult(ho, &sl.ov, &got, TRUE);
+            c.ok = r && got == sl.n;
+            c.err = r ? 0 : GetLastError();   // a short read is not "the drive is gone": re-read it in small pieces
+        } else { c.ok = false; c.err = sl.err; }
+        // Time this read held things up: from when it was queued or the previous one came back, whichever is later.
+        // (Measured from queueing alone, a slow USB stick would look slow everywhere with 4 reads waiting in line.)
+        const double t = now();
+        c.dt = t - std::max(sl.t, lastDone);
+        lastDone = t;
+        sl.pending = false;
+        head = (head + 1) % QD; --queued;
+        submit();   // keep the queue full while this chunk is looked at
+        return true;
+    };
+    auto seekTo = [&](uint64_t p) { drain(); nextPos = p; lastDone = 0; };
+    auto cleanup = [&]() {
+        drain();
+        if (ho != INVALID_HANDLE_VALUE) CloseHandle(ho);
+        for (auto& sl : slots) { if (sl.ev) CloseHandle(sl.ev); if (sl.buf) VirtualFree(sl.buf, 0, MEM_RELEASE); }
+        CloseHandle(h);
+        VirtualFree(buf, 0, MEM_RELEASE);
+    };
+
+    Chunk ck{};
+    while (take(ck)) {
+        pos = ck.pos;
+        const DWORD n = ck.n;
+        const bool ok = ck.ok;
+        const double dt = ck.dt;
         int state = 0;   // 0 ok, 1 slow, 2 very slow, 3 unreadable
         uint64_t skipBytes = 0;
         if (!ok) {
-            DWORD e = GetLastError();
+            DWORD e = ck.err;
             uint64_t before = bad;
             if (gone(e)) { disconnected = true; goneErr = e; }
             else probe(pos, n, now() + CHUNK_BUDGET);
             if (disconnected) {
-                CloseHandle(h);
-                VirtualFree(buf, 0, MEM_RELEASE);
+                cleanup();
                 emit("{\"type\":\"error\",\"code\":\"disconnected\",\"winerr\":%lu,\"pct\":%.2f,\"bad\":%llu,\"message\":\"the disk stopped responding during the scan (%lu)\"}",
                      goneErr, 100.0 * pos / total, bad, goneErr);
                 return 1;
@@ -288,22 +396,22 @@ int runScan(int argc, char** argv) {
                 }
             } else {
                 allBadRun = 0;
-                if (dt >= VERY_SLOW) { state = 2; ++verySlow; }
-                else if (dt >= SLOW) { state = 1; ++slow; }
+                if (dt >= VERY_SLOW * scale) { state = 2; ++verySlow; }
+                else if (dt >= SLOW * scale) { state = 1; ++slow; }
             }
         } else {
             allBadRun = 0;
-            if (dt >= VERY_SLOW) { state = 2; ++verySlow; }
-            else if (dt >= SLOW) { state = 1; ++slow; }
+            if (dt >= VERY_SLOW * scale) { state = 2; ++verySlow; }
+            else if (dt >= SLOW * scale) { state = 1; ++slow; }
         }
 
-        int c = cellOf(pos);
-        if (state > cell[c]) cell[c] = state;
+        for (int c = cellOf(pos); c <= cellOf(pos + n - 1); ++c) if (state > cell[c]) cell[c] = state;   // a 4 MiB read can cover two cells of a small drive
         pos += n;
         if (skipBytes) {
             markBad(pos, skipBytes);
             for (int k = cellOf(pos); k <= cellOf(pos + skipBytes - 1); ++k) cell[k] = 3;
             pos += skipBytes;
+            seekTo(pos);
         }
         int doneCell = int((pos * CELLS) / total) - 1;
         if (pos >= total) doneCell = CELLS - 1;
@@ -319,8 +427,7 @@ int runScan(int argc, char** argv) {
             pendingCells.clear();
         }
     }
-    CloseHandle(h);
-    VirtualFree(buf, 0, MEM_RELEASE);
+    cleanup();
 
     std::string lbas, rj;
     for (size_t i = 0; i < badLbas.size(); ++i) lbas += (i ? "," : "") + std::to_string(badLbas[i]);
