@@ -37,7 +37,7 @@ function buildReport({ scan, alerts, device, key, customer, version }) {
   return {
     v: 1, key, device: { id: device.id, secret: device.secret }, customer: String(customer || '').slice(0, 120), version,
     pc: { name: scan.computer?.name || '', os: scan.computer?.os || '' },
-    disks: (scan.disks || []).map(diskInfo),
+    disks: (scan?.disks || []).map(diskInfo),
     alerts: (alerts || []).map(a => ({ id: a.id || '', model: a.model, serial: a.key, letters: a.letters || [], kind: a.kind || '', text: a.text || [] })),
     at: new Date().toISOString(),
   };
@@ -67,11 +67,15 @@ async function post(url, body) {
 }
 
 // opts: { url, key, customer, version, deviceFile, scan, alerts, force }
+// R3: skipped says why nothing was sent: 'nourl' | 'nokey' (no shop to send to) | 'empty' (no drives and no alerts)
+// | 'notdue' (heartbeat not due, never with alerts). A scan with no drives but with alerts ("drive gone") is sent.
 async function send(opts) {
-  if (!opts.url || !opts.key || !opts.scan?.disks?.length) return { ok: false, skipped: true };
+  if (!opts.url) return { ok: false, skipped: 'nourl' };
+  if (!opts.key) return { ok: false, skipped: 'nokey' };
+  if (!opts.scan?.disks?.length && !(opts.alerts || []).length) return { ok: false, skipped: 'empty' };
   const device = loadDevice(opts.deviceFile);
   const rep = buildReport({ ...opts, device });
-  if (!opts.force && !due(device, rep)) return { ok: true, skipped: true };
+  if (!opts.force && !due(device, rep)) return { ok: true, skipped: 'notdue' };
   const r = await post(opts.url, rep);
   if (r.ok) saveDevice(opts.deviceFile, { ...device, lastSent: Date.now(), lastHash: stateHash(rep) });
   return r;

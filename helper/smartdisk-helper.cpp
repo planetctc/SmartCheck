@@ -34,6 +34,7 @@ DEFINE_DEVPROPKEY(SD_PciMaxLinkSpeed,     0x3ab22e31, 0x8264, 0x4b4e, 0x9a, 0xf5
 DEFINE_DEVPROPKEY(SD_PciMaxLinkWidth,     0x3ab22e31, 0x8264, 0x4b4e, 0x9a, 0xf5, 0xa8, 0xd2, 0xd8, 0xe3, 0x3e, 0x62, 12);
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -702,29 +703,50 @@ std::string diskLine(const Disk& d) {
 }
 } // namespace
 
+// R1: drive letters and the protection check open every volume and every disk too, so a hanging disk can hang them.
+// They run in their own thread; when they are not done within META_MS every disk is printed with no letters and
+// protectReasons ["unknown"] (safe: erase / fill stay locked) and the scan goes on.
+struct MetaResult {
+    std::vector<Disk> meta = std::vector<Disk>(32);
+    std::map<int, DiskProtection> prot;
+    std::atomic<bool> done{ false };
+};
+
 static int runLines() {
-    const ULONGLONG start = GetTickCount64(), WATCHDOG_MS = 10000;
+    const ULONGLONG start = GetTickCount64(), WATCHDOG_MS = 10000, META_MS = 8000;
     for (int i = 0; i < 32; ++i) std::thread(readOne, i).detach();
-    // Letters, boot / system protection: from the volumes, not from the disks themselves, so done here meanwhile.
-    std::vector<Disk> meta(32);
-    for (int i = 0; i < 32; ++i) meta[i].index = i;
-    assignLetters(meta);
-    auto prot = diskProtection();
-    const bool unknown = prot.count(-1) && !prot[-1].reasons.empty();
+    auto mr = std::make_shared<MetaResult>();
+    for (int i = 0; i < 32; ++i) mr->meta[i].index = i;
+    std::thread([mr] {
+        // Test hook for CI: pretend the volume queries hang (SMARTCHECK_TEST_META_DELAY_MS).
+        char delay[16]{}; size_t n = 0;
+        if (getenv_s(&n, delay, "SMARTCHECK_TEST_META_DELAY_MS") == 0 && n > 1) Sleep((DWORD)atoi(delay));
+        assignLetters(mr->meta);
+        mr->prot = diskProtection();
+        mr->done.store(true, std::memory_order_release);
+    }).detach();
+    bool metaOk = false, metaGaveUp = false;
     auto addMeta = [&](Disk& d) {
-        d.letters = meta[d.index].letters;
-        auto it = prot.find(d.index);
-        if (it != prot.end()) { d.protectReasons = it->second.reasons; d.bootPart = it->second.bootPart; }
-        if (unknown) d.protectReasons.push_back("unknown");
+        if (!metaOk) { d.protectReasons.push_back("unknown"); return; }
+        d.letters = mr->meta[d.index].letters;
+        auto all = mr->prot.find(-1);
+        auto it = mr->prot.find(d.index);
+        if (it != mr->prot.end()) { d.protectReasons = it->second.reasons; d.bootPart = it->second.bootPart; }
+        if (all != mr->prot.end() && !all->second.reasons.empty()) d.protectReasons.push_back("unknown");
     };
     bool printed[32]{};
     for (;;) {
+        if (!metaOk && !metaGaveUp) {
+            if (mr->done.load(std::memory_order_acquire)) metaOk = true;
+            else if (GetTickCount64() - start > META_MS) metaGaveUp = true;
+        }
+        const bool metaReady = metaOk || metaGaveUp;
         bool all = true;
         for (int i = 0; i < 32; ++i) {
             if (printed[i]) continue;
             const int st = g_slots[i].state.load(std::memory_order_acquire);
             if (st == 3) { printed[i] = true; continue; }
-            if (st == 2) {
+            if (st == 2 && metaReady) {
                 Disk d = g_slots[i].d;
                 addMeta(d);
                 std::vector<Disk> one{ d };
@@ -735,7 +757,7 @@ static int runLines() {
             }
             all = false;
         }
-        if (all || GetTickCount64() - start > WATCHDOG_MS) break;
+        if ((all && metaReady) || GetTickCount64() - start > WATCHDOG_MS) break;
         Sleep(30);
     }
     // Still not answering after 10 s: report it, do not wait for it.
@@ -747,7 +769,8 @@ static int runLines() {
         line.insert(line.size() - 1, ",\"hung\":true");
         printLine(line);
     }
-    printLine(std::string("{\"type\":\"end\",\"version\":1,\"elevated\":") + (g_denied ? "false" : "true") + "}");
+    printLine(std::string("{\"type\":\"end\",\"version\":1,\"elevated\":") + (g_denied ? "false" : "true") +
+              (metaOk ? "" : ",\"metaTimeout\":true") + "}");
     CloseHandle(GetStdHandle(STD_OUTPUT_HANDLE));
     ExitProcess(0);   // a hung disk thread can never finish: do not wait for it
 }

@@ -431,15 +431,27 @@ function loadMonitor() { const m = readJson(monitorFile(), null); return m && ty
 function saveMonitor(m) { writeJsonSafe(monitorFile(), m, 2); }
 
 // Record a baseline for disks seen for the first time (also from normal scans, so the shop's own check sets it).
+// R4: the window's scans and the background checks take turns with monitor.json (load, check, save, send), so one
+// cannot overwrite the other's alerts or baselines, and the same change is not turned into two alerts.
+let monitorQueue = Promise.resolve();
+function withMonitorLock(fn) {
+  const run = monitorQueue.then(fn, fn);
+  monitorQueue = run.catch(() => {});
+  return run;
+}
+
 function updateMonitor(scan, notify) {
   if (!scan || scan.mock) return;
-  history.record(historyFile(), scan);
-  const m = loadMonitor();
-  const { state, alerts } = monitor.check({ disks: m.disks || {}, outbox: m.outbox }, scan, Date.now(), limits.limitsOf(loadSettings()));
-  saveMonitor({ ...m, disks: state.disks, outbox: state.outbox });
-  const shown = alerts.filter(a => !a.repeat);
-  if (notify && shown.length) showAlerts(shown, scan);
-  sendAlerts(scan, alerts);
+  return withMonitorLock(async () => {
+    history.record(historyFile(), scan);
+    const m = loadMonitor();
+    scan = monitor.resolveStandby({ disks: m.disks || {} }, scan);
+    const { state, alerts } = monitor.check({ disks: m.disks || {}, outbox: m.outbox }, scan, Date.now(), limits.limitsOf(loadSettings()));
+    saveMonitor({ ...m, disks: state.disks, outbox: state.outbox });
+    const shown = alerts.filter(a => !a.repeat);
+    if (notify && shown.length) showAlerts(shown, scan);
+    await sendAlerts(scan, alerts);
+  }).catch(() => {});
 }
 
 // M2: alerts wait in monitor.json (outbox) until the shop's service has answered ok. Without a licence there is no
@@ -456,7 +468,8 @@ function withLastReadings(scan) {
 async function sendAlerts(scan, alerts) {
   const r = await remoteSend(withLastReadings(scan), alerts);
   const ids = alerts.map(a => a.id).filter(Boolean);
-  if (ids.length && (r.ok || r.skipped)) saveMonitor(monitor.delivered(loadMonitor(), ids));
+  // R3: only when the shop has them, or there is no shop to send to. Not when nothing could be sent this time.
+  if (ids.length && (r.ok && !r.skipped || ['nolicense', 'nourl', 'nokey'].includes(r.skipped))) saveMonitor(monitor.delivered(loadMonitor(), ids));
   return r;
 }
 
@@ -466,7 +479,9 @@ const remoteUrl = () => (loadSettings().remoteUrl || REMOTE_URL).trim();
 let remoteLast = null;
 async function remoteSend(scan, alerts, force) {
   try {
-    if (!scan || scan.mock || !license.status(licenseFile()).licensed || !remoteUrl()) return { ok: false, skipped: true };
+    if (!scan || scan.mock) return { ok: false, skipped: 'mock' };
+    if (!license.status(licenseFile()).licensed) return { ok: false, skipped: 'nolicense' };
+    if (!remoteUrl()) return { ok: false, skipped: 'nourl' };
     let key = ''; try { key = fs.readFileSync(licenseFile(), 'utf8').trim(); } catch {}
     const r = await remote.send({ url: remoteUrl(), key, customer: loadSettings().remoteCustomer, version: app.getVersion(), deviceFile: deviceFile(), scan, alerts, force });
     if (!r.skipped) remoteLast = { ...r, at: new Date().toISOString() };
@@ -497,23 +512,33 @@ async function queryTaskUser() {
   const out = await runPs(`$t=Get-ScheduledTask -TaskName '${MONITOR_TASK}' -ErrorAction SilentlyContinue; ` +
     "if (-not $t) { 'none:' } else { $u=$t.Principal.UserId; " +
     "if ($u -match '^S-1-') { try { $u=(New-Object System.Security.Principal.SecurityIdentifier($u)).Translate([System.Security.Principal.NTAccount]).Value } catch {} }; 'user:' + $u }");
-  if (!out) return null;
-  if (out.startsWith('none:')) return '';
-  return out.startsWith('user:') ? out.slice(5) || null : null;
+  if (out && out.startsWith('none:')) return '';
+  if (out && out.startsWith('user:') && out.length > 5) return out.slice(5);
+  // R10: PowerShell blocked by policy or too slow: ask schtasks instead.
+  return new Promise((resolve) => {
+    execFile('schtasks.exe', ['/Query', '/TN', MONITOR_TASK, '/XML'], { windowsHide: true, encoding: 'utf8', timeout: 15000 }, (err, xml) => {
+      if (err) return resolve(/cannot find|找不到|不存在/i.test(String(err.message) + String(xml || '')) ? '' : null);
+      resolve((String(xml).match(/<UserId>([^<]*)<\/UserId>/) || [])[1] || null);
+    });
+  });
 }
 
-// M4: who is signed in to Windows (not the admin account typed into the UAC prompt) and whether that account is an
-// administrator. admin: null = could not tell (no warning then).
+// M4 / R9: who is signed in to this Windows session (not the admin account typed into the UAC prompt): the owner of
+// explorer.exe in our session, which also works over Remote Desktop (Win32_ComputerSystem.UserName is empty there).
+// admin: true / false only when sure; null when the account could get admin rights through a group (no warning then).
 function signedInUser() {
   if (process.platform !== 'win32') return Promise.resolve({ user: '', admin: null });
-  const ps = PS_UTF8 + "$u=(Get-CimInstance Win32_ComputerSystem).UserName; $a=$null; " +
-    "try { $m=@(Get-LocalGroupMember -SID S-1-5-32-544 -ErrorAction Stop | ForEach-Object { $_.Name }); $a=($m -contains $u) } catch {}; " +
+  const ps = "$s=(Get-Process -Id $PID).SessionId; $u=$null; " +
+    "$p=Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Where-Object { $_.SessionId -eq $s } | Select-Object -First 1; " +
+    "if ($p) { $o=Invoke-CimMethod -InputObject $p -MethodName GetOwner; if ($o.User) { $u = if ($o.Domain) { $o.Domain + '\\' + $o.User } else { $o.User } } }; " +
+    "if (-not $u) { $u=(Get-CimInstance Win32_ComputerSystem).UserName }; $a=$null; " +
+    "try { $sid=(New-Object System.Security.Principal.NTAccount($u)).Translate([System.Security.Principal.SecurityIdentifier]).Value; " +
+    "$m=@(Get-LocalGroupMember -SID S-1-5-32-544 -ErrorAction Stop); " +
+    "if (@($m | Where-Object { $_.SID.Value -eq $sid }).Count) { $a=$true } elseif (-not @($m | Where-Object { $_.ObjectClass -eq 'Group' }).Count) { $a=$false } } catch {}; " +
     "[pscustomobject]@{user=$u; admin=$a} | ConvertTo-Json -Compress";
-  return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, encoding: 'utf8', timeout: 20000 }, (err, out) => {
-      try { const j = JSON.parse(String(out).trim()); resolve({ user: j.user || '', admin: typeof j.admin === 'boolean' ? j.admin : null }); }
-      catch { resolve({ user: '', admin: null }); }
-    });
+  return runPs(ps).then((out) => {
+    try { const j = JSON.parse(out); return { user: j.user || '', admin: typeof j.admin === 'boolean' ? j.admin : null }; }
+    catch { return { user: '', admin: null }; }
   });
 }
 
@@ -533,7 +558,7 @@ async function setMonitorTask(enabled, opts = {}) {
   const user = enabled ? (await signedInUser()).user || taskUser() : '';
   if (enabled && opts.keepUser) {
     const cur = await queryTaskUser();
-    if (cur === null || (cur && !sameUser(cur, user))) return false;
+    if (cur && !sameUser(cur, user)) return false;   // R10: could not tell (null): create it as before
   }
   return new Promise((resolve) => {
     if (!enabled) return execFile('schtasks.exe', ['/Delete', '/TN', MONITOR_TASK, '/F'], { windowsHide: true }, () => resolve(true));
@@ -622,27 +647,37 @@ const WAKE_READ_MS = 24 * 3600 * 1000;   // M3: sleeping drives are still read (
 async function monitorCheck(manual) {
   if (checking) return;
   checking = true;
-  try { await monitorCheckOnce(manual); } finally { checking = false; }
+  try { await withMonitorLock(() => monitorCheckOnce(manual)); } finally { checking = false; }
 }
 
 async function monitorCheckOnce(manual) {
   if (loadMonitor().enabled === false) return;   // turned off in Settings
   // M3: do not spin up sleeping hard drives every 15 minutes; a full read once a day, and when asked from the tray.
   const wake = manual || Date.now() - (loadMonitor().lastWakeRead || 0) >= WAKE_READ_MS;
-  const scan = await scanDisksOnly({ noWake: !wake });
-  // M1: no drives at all is a problem to report, unless the helper itself failed (or was not elevated).
-  if (!scan.disks?.length && (scan.error || scan.elevated === false || !Array.isArray(scan.disks))) return;
-  history.record(historyFile(), scan);
-  const m = loadMonitor();
-  if (wake) m.lastWakeRead = Date.now();
+  let scan = await scanDisksOnly({ noWake: !wake });
+  // CPU / GPU / board temperatures are read before monitor.json is loaded (R4: no wait between load and save).
   const st = loadSettings(), lim = limits.limitsOf(st);
+  let sens = [], sensOn = false;
+  if (limits.featureOn(st, 'sensors') && !burn) {   // not during a burn-in: the test makes the PC hot on purpose
+    sensOn = true;
+    try { sens = ((await sensors.read(sensorsPath())) || []).map(x => ({ ...x, level: sensorLevel(x, lim) })); } catch {}
+  }
+  const m = loadMonitor();
+  // M1 / R1: no drives at all. The helper timed out without printing a single drive (a failing drive can hang every
+  // disk query): after two checks in a row every settled drive is "not responding". Not elevated, the helper missing
+  // or crashing: nothing can be said, no alert.
+  if (!scan.disks?.length) {
+    const timedOut = scan.partial && scan.error === 'timeout';
+    if (!timedOut && (scan.error || scan.elevated === false || !Array.isArray(scan.disks))) return;
+    if (timedOut) scan = { ...scan, disks: [], stuck: true, computer: { name: os.hostname(), os: (os.version ? os.version() : os.type()) + ' ' + os.release() } };
+  }
+  if (!scan.stuck) history.record(historyFile(), scan);
+  if (wake) m.lastWakeRead = Date.now();
+  scan = monitor.resolveStandby({ disks: m.disks || {} }, scan);
   const { state, alerts } = monitor.check({ disks: m.disks || {}, outbox: m.outbox }, scan, Date.now(), lim);
   // CPU / GPU / board temperatures too (the shop sets the limits in Settings → 警告门槛).
-  let sensState = m.sensors || {}, sensAlerts = [], sens = [];
-  if (limits.featureOn(st, 'sensors') && !burn) {   // not during a burn-in: the test makes the PC hot on purpose
-    try { sens = ((await sensors.read(sensorsPath())) || []).map(x => ({ ...x, level: sensorLevel(x, lim) })); } catch {}
-    ({ state: sensState, alerts: sensAlerts } = monitor.checkSensors(sensState, sens, Date.now(), lim));
-  }
+  let sensState = m.sensors || {}, sensAlerts = [];
+  if (sensOn) ({ state: sensState, alerts: sensAlerts } = monitor.checkSensors(sensState, sens, Date.now(), lim));
   saveMonitor({ ...m, disks: state.disks, outbox: state.outbox, sensors: sensState });
   await sendAlerts(scan, alerts);
   const all = [...alerts.filter(a => !a.repeat), ...sensAlerts];   // M2: resent alerts were already shown
@@ -743,7 +778,10 @@ ipcMain.handle('settings:save', (_e, v) => {
   // Background monitor switch lives in monitor.json (the tray reads it) and the logon task.
   if ('monitorOn' in v) {
     const on = v.monitorOn === '1';
-    if (on !== (loadMonitor().enabled !== false)) { saveMonitor({ ...loadMonitor(), enabled: on }); setMonitorTask(on); }
+    const was = loadMonitor().enabled !== false;
+    if (on !== was) saveMonitor({ ...loadMonitor(), enabled: on });
+    // Saving with the monitor on (re)creates the logon task for the signed-in account (also when it went missing).
+    if (on) setMonitorTask(true); else if (was) setMonitorTask(false);
     if (!on) { stopMonitorTimers(); if (tray) { tray.destroy(); tray = null; } }
     delete v.monitorOn;
   }

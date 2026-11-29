@@ -11,3 +11,4 @@ CREATE INDEX IF NOT EXISTS events_open ON events(ack, at);
 CREATE TABLE IF NOT EXISTS alert_ids (
   device_id TEXT NOT NULL, alert_id TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (device_id, alert_id)
 );
+CREATE INDEX IF NOT EXISTS alert_ids_at ON alert_ids(at);

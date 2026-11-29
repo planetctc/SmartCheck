@@ -41,6 +41,27 @@ jobs:
           npm run build:helper
           npm run build:diskspd
           npm run build:sensors
+      # R1: a hanging disk can hang the volume / protection queries. The drives must still be printed within ~10 s,
+      # locked as "unknown". The test hook makes those queries wait 15 s.
+      - name: Helper keeps answering when volume queries hang
+        shell: pwsh
+        run: |
+          $exe = 'helper/build/Release/smartdisk-helper.exe'
+          $out = & $exe --lines
+          $out | ForEach-Object { Write-Host $_ }
+          if (-not ($out | Where-Object { $_ -match '"type":"end"' -and $_ -notmatch 'metaTimeout' })) { throw 'normal run: no end line or meta timed out' }
+          $env:SMARTCHECK_TEST_META_DELAY_MS = '15000'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $out = & $exe --lines
+          $sec = $sw.Elapsed.TotalSeconds
+          Remove-Item Env:SMARTCHECK_TEST_META_DELAY_MS
+          $out | ForEach-Object { Write-Host $_ }
+          Write-Host "took $sec s"
+          if ($sec -gt 13) { throw "helper took $sec s with hanging volume queries" }
+          if (-not ($out | Where-Object { $_ -match '"type":"end".*"metaTimeout":true' })) { throw 'no end line with metaTimeout' }
+          $disks = @($out | Where-Object { $_ -match '"type":"disk"' })
+          if ($disks.Count -eq 0) { throw 'no disk lines' }
+          foreach ($d in $disks) { if ($d -notmatch '"protectReasons":\[[^\]]*"unknown"') { throw "disk not locked: $d" } }
       # Code signing with PLANET's own certificate (optional). Repository secrets, set by the shop owner:
       #   CODESIGN_PFX       the .pfx file as base64 (one line)
       #   CODESIGN_PASSWORD  the .pfx password

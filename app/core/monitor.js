@@ -55,11 +55,13 @@ function check(state, scan, now = Date.now(), lim = {}) {
   const outbox = Array.isArray(state.outbox) ? state.outbox : [];
   const fresh = [];
   const seen = new Set();
-  const anyHung = (scan.disks || []).some(d => d.hung);
+  const hungCount = (scan.disks || []).filter(d => d.hung).length;
+  // R1: scan.stuck = the helper gave no answer at all (timed out with no drives): every settled drive "not responding".
+  const stuck = !!scan.stuck;
   const newEntry = (d, cur) => ({ v: 2, model: d.model, baseline: cur, ack: cur, hotCount: 0, lastHotAlert: 0 });
   const track = (e, d) => {   // M1 / M7 bookkeeping for a disk that is here
     if (e.v !== 2 || e.firstSeen == null) e.firstSeen = now;
-    Object.assign(e, { v: 2, bus: d.bus, sizeBytes: d.sizeBytes, noSerial: !d.serial, lastSeen: now, missCount: 0 });
+    Object.assign(e, { v: 2, bus: d.bus, sizeBytes: d.sizeBytes, index: d.index, noSerial: !d.serial, lastSeen: now, missCount: 0 });
     if ((d.letters || []).length) e.letters = d.letters;
   };
   const missAlert = (key, e, why) => {
@@ -132,9 +134,11 @@ function check(state, scan, now = Date.now(), lim = {}) {
     e.model = d.model;
   }
 
-  // M1: known drives that are not in this scan at all. Two checks in a row (a USB drive that was unplugged: never),
-  // straight away when a drive in this scan stopped answering (that is most likely this one).
+  // M1: known drives that are not in this scan at all. Two checks in a row (a USB drive that was unplugged: never).
+  // R6: when drives in this scan stopped answering (hung) and no more drives are missing than hung, those are most
+  // likely the missing ones: "not responding" straight away. Otherwise every missing drive waits for the second check.
   // M7: USB / serial-less drives not seen for 90 days are forgotten, so monitor.json does not keep growing.
+  const missing = [];
   for (const [key, e] of Object.entries(state.disks)) {
     if (seen.has(key)) continue;
     if (e.v !== 2) continue;   // older entry without tracking (and possibly an old key): never alert on it
@@ -142,7 +146,11 @@ function check(state, scan, now = Date.now(), lim = {}) {
     if ((e.bus === 'usb' || e.noSerial) && now - e.lastSeen > FORGET_MS) { delete state.disks[key]; continue; }
     e.missCount = (e.missCount || 0) + 1;
     if (e.bus === 'usb' || e.lastSeen - (e.firstSeen ?? e.lastSeen) < SETTLED_MS) continue;
-    if (e.missCount >= MISS_CHECKS || anyHung) missAlert(key, e, 'gone');
+    missing.push([key, e]);
+  }
+  const atOnce = hungCount > 0 && missing.length <= hungCount;
+  for (const [key, e] of missing) {
+    if (e.missCount >= MISS_CHECKS || atOnce) missAlert(key, e, hungCount || stuck ? 'mute' : 'gone');
   }
 
   // M2: every alert stays in the outbox until the shop has it (delivered()). Those still waiting go out again.
@@ -150,6 +158,28 @@ function check(state, scan, now = Date.now(), lim = {}) {
   for (const a of fresh) { a.id = crypto.randomUUID(); a.at = new Date(now).toISOString(); }
   state.outbox = [...outbox, ...fresh].slice(-OUTBOX_MAX);
   return { state, alerts: [...repeats, ...fresh] };
+}
+
+// R2: a USB-SATA drive left asleep (--nowake) is only known by its USB bridge's name and serial, not the drive's own.
+// Give it back the identity of the one USB drive this PC knows with the same size (same port preferred), so the
+// monitor and the shop report see the same drive as when it is awake. Returns a new scan; the input is not changed.
+function resolveStandby(state, scan) {
+  if (!scan || !Array.isArray(scan.disks) || !state || !state.disks) return scan;
+  if (!scan.disks.some(d => d.standby && d.bus === 'usb')) return scan;
+  const present = new Set(scan.disks.filter(d => !d.standby).map(diskKey));
+  const used = new Set();
+  const disks = scan.disks.map(d => {
+    if (!d.standby || d.bus !== 'usb' || state.disks[diskKey(d)]) return d;
+    const cands = Object.entries(state.disks).filter(([k, e]) => e.v === 2 && e.bus === 'usb' && !present.has(k) && !used.has(k)
+      && Number(e.sizeBytes) === Number(d.sizeBytes));
+    const same = cands.filter(([, e]) => e.index === d.index);
+    const pick = same.length === 1 ? same[0] : cands.length === 1 ? cands[0] : null;
+    if (!pick) return d;
+    used.add(pick[0]);
+    const [k, e] = pick;
+    return { ...d, serial: e.noSerial ? '' : k, model: e.model || d.model };
+  });
+  return { ...scan, disks };
 }
 
 // M2: the shop received these alerts (or there is no shop to send to): stop sending them.
@@ -204,4 +234,4 @@ function checkSensors(state, sensors, now = Date.now(), lim = {}) {
   return { state, alerts };
 }
 
-module.exports = { check, delivered, checkSensors, rebase, diskKey };
+module.exports = { check, delivered, resolveStandby, checkSensors, rebase, diskKey };

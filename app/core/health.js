@@ -140,9 +140,10 @@ function evaluateNvme(disk) {
   if (fail) { status = 'bad'; reasons.push(L('NVMe 严重警告：', 'NVMe critical warning: ') + nvmeBits.warningTexts(fail).join(L('；', '; '))); }
   if (n.criticalWarning & nvmeBits.TEMP_BIT) { if (status === 'good') status = 'warn'; reasons.push(L('温度超过硬盘自己的警告值', 'Temperature above the drive\'s own warning limit')); }
   if (n.availableSpare < n.spareThreshold) { status = 'bad'; reasons.push(L('备用空间低于阈值', 'Available spare below threshold')); }
-  if (n.mediaErrors > 0 && status === 'good') { status = 'warn'; reasons.push(L('介质错误', 'Media errors') + `: ${n.mediaErrors}`); }
+  // R5: every reason is listed even when the drive is already "warn" / "bad" (e.g. hot); the status only goes up.
+  if (n.mediaErrors > 0) { if (status === 'good') status = 'warn'; reasons.push(L('介质错误', 'Media errors') + `: ${n.mediaErrors}`); }
   if (n.percentageUsed >= 100) { status = 'bad'; reasons.push(L('寿命已用完（100%）', 'Rated life used up (100%)')); }
-  else if (n.percentageUsed >= 90 && status === 'good') { status = 'warn'; reasons.push(L('寿命已用超过 90%', 'Over 90% of rated life used')); }
+  else if (n.percentageUsed >= 90) { if (status === 'good') status = 'warn'; reasons.push(L('寿命已用超过 90%', 'Over 90% of rated life used')); }
 
   const tb = units => (units * 512000 / 1e12).toFixed(2) + ' TB'; // 1 unit = 1000 * 512 bytes
   const st = v => (v === 'bad' ? 'bad' : v === 'warn' ? 'warn' : 'ok');
@@ -165,7 +166,8 @@ function evaluateNvme(disk) {
   ].map(([id, name, value, state]) => ({ id, name, value, state: st(state) }));
 
   const health = clamp(100 - n.percentageUsed);
-  // Only "warn" because it is hot right now: the monitor's own overheating alert covers it, not a health alert.
+  // Only "warn" because it is hot right now (the temperature bit is the only reason): the monitor's own overheating
+  // alert covers it, not a health alert.
   const heatOnly = status === 'warn' && reasons.length === 1 && (n.criticalWarning & nvmeBits.TEMP_BIT) !== 0;
   return {
     heatOnly,

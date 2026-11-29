@@ -210,3 +210,64 @@ test('M7: rebase keeps the alerts still waiting for the shop', () => {
   assert.deepEqual(st.outbox, [{ id: 'z' }]);
   assert.equal(st.disks.W1.v, 2);
 });
+
+// ---------------- 0.19.8 review (R1-R6) ----------------
+test('R6: a hung drive in the scan: the missing drive is "not responding" at once', () => {
+  const r = monitor.check(settled(wd()), { disks: [{ index: 0, bus: 'other', hung: true, smartOk: false, error: 'timeout' }] }, T1 + 15 * MIN);
+  assert.equal(r.alerts.length, 1);
+  assert.match(r.alerts[0].text[0], /没有回应|not responding/);
+});
+
+test('R6: more drives missing than hung: they wait for the second check', () => {
+  const two = settled(wd(), sg(0, { index: 1 }));
+  const hung = { index: 0, bus: 'other', hung: true, smartOk: false, error: 'timeout' };
+  let r = monitor.check(two, { disks: [hung] }, T1 + 15 * MIN);
+  assert.equal(r.alerts.length, 0);
+  r = monitor.check(r.state, { disks: [hung] }, T1 + 30 * MIN);
+  assert.equal(r.alerts.length, 2);
+  assert.ok(r.alerts.every(a => /没有回应|not responding/.test(a.text[0])));
+});
+
+test('R1: the helper gave no answer twice in a row: every settled drive is "not responding"', () => {
+  let r = monitor.check(settled(wd(), sg(0, { index: 1 })), { disks: [], stuck: true }, T1 + 15 * MIN);
+  assert.equal(r.alerts.length, 0);
+  r = monitor.check(r.state, { disks: [], stuck: true }, T1 + 30 * MIN);
+  assert.equal(r.alerts.length, 2);
+  assert.ok(r.alerts.every(a => a.kind === 'missing' && /没有回应|not responding/.test(a.text[0])));
+});
+
+test('R2: a sleeping USB drive (bridge name) is matched to the drive seen awake', () => {
+  const awake = wd({ serial: 'WD-REAL1', model: 'WDC WD20EZAZ', bus: 'usb', index: 2, sizeBytes: 2e12 });
+  let st = monitor.check(base(awake), { disks: [awake] }, T1).state;
+  const asleep = { index: 2, model: 'WD Elements 25A3', serial: '575833', bus: 'usb', sizeBytes: 2e12, smartOk: false, standby: true };
+  for (let i = 1; i <= 3; i++) {
+    const scan = monitor.resolveStandby(st, { disks: [asleep] });
+    assert.equal(scan.disks[0].serial, 'WD-REAL1');
+    assert.equal(asleep.serial, '575833');   // the input is not changed
+    st = monitor.check(st, scan, T1 + i * 15 * MIN).state;
+  }
+  assert.equal(st.disks['WD-REAL1'].missCount, 0);
+  assert.deepEqual(Object.keys(st.disks), ['WD-REAL1']);
+  const rep = remote.buildReport({ device: { id: 'x' }, scan: monitor.resolveStandby(st, { computer: {}, disks: [asleep] }), alerts: [] });
+  assert.deepEqual(rep.disks.map(d => d.serial), ['WD-REAL1']);
+});
+
+test('R2: two USB drives of the same size: only the one on the same port is matched', () => {
+  const a = wd({ serial: 'A1', bus: 'usb', index: 2, sizeBytes: 2e12 }), b = wd({ serial: 'B1', bus: 'usb', index: 3, sizeBytes: 2e12 });
+  const st = monitor.check(base(a, b), { disks: [a, b] }, T1).state;
+  const asleep = { index: 3, model: 'Bridge', serial: 'X', bus: 'usb', sizeBytes: 2e12, smartOk: false, standby: true };
+  assert.equal(monitor.resolveStandby(st, { disks: [asleep] }).disks[0].serial, 'B1');
+  assert.equal(monitor.resolveStandby(st, { disks: [{ ...asleep, index: 5 }] }).disks[0].serial, 'X');   // cannot tell: left alone
+});
+
+test('R3: a "drive gone" alert from a scan with no drives is still sent to the shop', async () => {
+  let r = monitor.check(settled(wd()), { disks: [] }, T1 + 15 * MIN);
+  r = monitor.check(r.state, { disks: [] }, T1 + 30 * MIN);
+  assert.equal(r.alerts.length, 1);
+  const dev = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-')), 'device.json');
+  const sent = await remote.send({ url: 'http://127.0.0.1:9', key: 'x.y', customer: 'c', version: 't', deviceFile: dev, scan: { computer: { name: 'PC' }, disks: [] }, alerts: r.alerts });
+  assert.equal(sent.skipped, undefined);   // it tried (and failed: nothing listens on port 9)
+  assert.equal(sent.ok, false);
+  assert.equal((await remote.send({ url: 'http://127.0.0.1:9', key: 'x.y', deviceFile: dev, scan: { disks: [] }, alerts: [] })).skipped, 'empty');
+  assert.equal((await remote.send({ url: '', key: 'x.y', deviceFile: dev, scan: { disks: [wd()] }, alerts: r.alerts })).skipped, 'nourl');
+});

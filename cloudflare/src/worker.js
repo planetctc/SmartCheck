@@ -49,7 +49,7 @@ async function report(req, env) {
   const id = str(b.device?.id, 64), secret = str(b.device?.secret, 128);
   if (!/^[0-9a-f-]{36}$/.test(id) || secret.length < 20) return json({ ok: false, error: 'device' }, 400);
   const sh = await sha256(secret);
-  const old = await env.DB.prepare('SELECT secret, customer FROM devices WHERE id=?').bind(id).first();
+  const old = await env.DB.prepare('SELECT secret, customer, disks, worst FROM devices WHERE id=?').bind(id).first();
   if (old && old.secret !== sh) return json({ ok: false, error: 'device' }, 403);
 
   const disks = (Array.isArray(b.disks) ? b.disks : []).slice(0, 24).map(d => ({
@@ -61,25 +61,30 @@ async function report(req, env) {
   const rank = { bad: 3, warn: 2, unknown: 1, good: 0, standby: 0 };
   const worst = disks.reduce((w, d) => (rank[d.status] ?? 1) > (rank[w] ?? 0) ? d.status : w, 'good');
   const now = new Date().toISOString(), customer = str(b.customer, 120);
+  // R3: a report with no drives but with alerts means the PC could not read its drives this time: keep the drive
+  // list from the last report on the page, so the shop can see which drives they were.
+  const keepDisks = !disks.length && Array.isArray(b.alerts) && b.alerts.length && old && old.disks;
   await env.DB.prepare(`INSERT INTO devices (id, secret, customer, pc, os, version, first_seen, last_seen, disks, worst, licence)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10)
       ON CONFLICT(id) DO UPDATE SET customer=?3, pc=?4, os=?5, version=?6, last_seen=?7, disks=?8, worst=?9, licence=?10, hidden=0`)
-    .bind(id, sh, customer, str(b.pc?.name, 80), str(b.pc?.os, 120), str(b.version, 20), now, JSON.stringify(disks), worst, str(lic.n, 80)).run();
+    .bind(id, sh, customer, str(b.pc?.name, 80), str(b.pc?.os, 120), str(b.version, 20), now, keepDisks ? old.disks : JSON.stringify(disks), keepDisks ? 'bad' : worst, str(lic.n, 80)).run();
 
   // M2: the PC keeps sending an alert until it gets ok back, so the same alert can arrive again (after a timeout
   // where the answer was lost). Alerts carry an id: one already stored is not stored or notified again.
+  // R8: the id and the event are written together (one batch = one transaction): if it fails, the PC gets no ok, sends
+  // again, and the id is not there yet. Ids older than 90 days are cleared (a PC stops resending within days).
   const alerts = [];
   for (const a of (Array.isArray(b.alerts) ? b.alerts : []).slice(0, 50)) {
     const aid = str(a.id, 64);
-    if (aid) {
-      const r = await env.DB.prepare('INSERT OR IGNORE INTO alert_ids (device_id, alert_id, at) VALUES (?, ?, ?)').bind(id, aid, now).run();
-      if (!r.meta?.changes) continue;
-    }
-    alerts.push(a);
+    if (aid && await env.DB.prepare('SELECT 1 FROM alert_ids WHERE device_id=? AND alert_id=?').bind(id, aid).first()) continue;
     const text = (Array.isArray(a.text) ? a.text : [a.text]).slice(0, 8).map(x => str(x, 300));
-    await env.DB.prepare('INSERT INTO events (device_id, at, model, serial, letters, text) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(id, now, str(a.model, 80), str(a.serial, 60), JSON.stringify((a.letters || []).slice(0, 26)), JSON.stringify(text)).run();
+    const ev = env.DB.prepare('INSERT INTO events (device_id, at, model, serial, letters, text) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(id, now, str(a.model, 80), str(a.serial, 60), JSON.stringify((a.letters || []).slice(0, 26)), JSON.stringify(text));
+    if (aid) await env.DB.batch([env.DB.prepare('INSERT INTO alert_ids (device_id, alert_id, at) VALUES (?, ?, ?)').bind(id, aid, now), ev]);
+    else await ev.run();
+    alerts.push(a);
   }
+  if (alerts.length) await env.DB.prepare('DELETE FROM alert_ids WHERE at < ?').bind(new Date(Date.now() - 90 * 864e5).toISOString()).run();
   if (alerts.length) await notify(env, req, { customer: customer || old?.customer, pc: str(b.pc?.name, 80), alerts });
   else if (!old) await notify(env, req, { customer, pc: str(b.pc?.name, 80), alerts: [], first: true });
   return json({ ok: true });

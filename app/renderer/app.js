@@ -188,6 +188,7 @@ function capacityCard(d, t) {
   } else if (c?.status === 'error' || c?.error) body = `<div class="small st-bad">${L('检测失败：', 'Check failed: ')}${esc(c.code === 'nospace' ? L('没有剩余空间', 'no free space') : taskErrorText(c.code || c.error, c))}</div>`;
   else body = `<div class="muted small">${L('把剩余空间写满测试资料再读回来检查，找出「假容量」的 U 盘和便宜 SSD。原有文件不会动到，测完自动删除。', 'Fills the free space with test data and reads it back, to catch fake-capacity USB sticks and cheap SSDs. Existing files are not touched; test files are deleted afterwards.')}</div>`;
   const foot = busy ? `<div class="tool-status"><span class="spin"></span>${L('检测中…', 'Checking…')}</div><button class="cancel">${L('停止', 'Stop')}</button>`
+    : d.protected && (d.protectReasons || []).length && d.protectReasons.every(r => r === 'unknown') ? `<div class="muted small">${L(`不能检测：${esc(protectText(d.protectReasons))}。`, `Cannot check: ${esc(protectText(d.protectReasons))}.`)}</div>`
     : d.protected ? `<div class="muted small">${L('系统盘不能做容量检测（会把 C 盘写满），请接到别的电脑上测。', 'The system disk cannot be checked (it would fill up the Windows drive). Connect it to another PC to check it.')}</div>`
     : !letter ? `<div class="muted small">${L('没有盘符，无法检测。', 'No drive letter; cannot check.')}</div>`
     : `<div class="muted small">${L(`${esc(letter)} 盘，时间看剩余空间大小`, `Drive ${esc(letter)}; time depends on free space`)}</div><button class="go" data-kind="capacity" ${running ? 'disabled' : ''}>${c ? L('重新检测', 'Check again') : L('开始检测', 'Start')}</button>`;
@@ -201,7 +202,8 @@ const PROTECT_TEXT = () => ({
   pagefile: L('Windows 的虚拟内存（页面文件）在这块盘上', 'the Windows page file is on this disk'),
   app: L('smartCheck 装在这块盘上', 'smartCheck is installed on this disk'),
   data: L('smartCheck 的设置和记录存在这块盘上', 'smartCheck\'s settings and records are on this disk'),
-  unknown: L('看不出 Windows 用的是哪块盘，为了安全全部不能擦', 'cannot tell which disks Windows uses, so none can be erased'),
+  // R7: also when reading the volumes timed out: say what to do, not just a greyed-out button.
+  unknown: L('无法确认这块盘是否装有 Windows，所以先锁住；请按「重新检测」，或用管理员身份运行 smartCheck', 'cannot confirm whether Windows is on this disk, so it is locked for now; click Rescan, or run smartCheck as administrator'),
 });
 function protectText(reasons) {
   const t = PROTECT_TEXT();
@@ -1016,8 +1018,10 @@ async function showMonitorTask() {
     const t = await window.smartdisk.monitorTaskInfo();
     const lines = [];
     if (t.task) lines.push(L(`背景监控会在 ${t.task} 用户登录时启动。`, `The background monitor starts when ${t.task} signs in.`));
+    else if (t.task === null) lines.push(L('无法确认背景监控任务（Windows 没有回应），按「保存」会重新建立。', 'Cannot check the background monitor task (Windows did not answer). Click Save to set it up again.'));
+    else lines.push(L('背景监控任务还没有建立，按「保存」后会建立。', 'The background monitor task is not set up yet; it is created when you save.'));
     if (t.task && t.user && t.task.toLowerCase().split('\\').pop() !== t.user.toLowerCase().split('\\').pop())
-      lines.push(L(`现在登录的是 ${t.user}，这个账号登录时不会启动。要改成这个账号，把「背景监控」关掉再打开。`, `${t.user} is signed in now; it will not start for this account. To switch, turn the background monitor off and on again.`));
+      lines.push(L(`现在登录的是 ${t.user}，这个账号登录时不会启动。要改成这个账号，按「保存」。`, `${t.user} is signed in now; it will not start for this account. Click Save to switch to this account.`));
     if (t.admin === false) {
       lines.push(L('这个账号是标准用户，背景监控不能运行。请把客户账号改成管理员，或者用管理员账号登录。', 'This account is a standard user; the background monitor cannot run. Make the customer account an administrator, or sign in with an administrator account.'));
       el.classList.add('warn-text');
