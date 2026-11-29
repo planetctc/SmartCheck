@@ -69,3 +69,26 @@ test('S1: reports carry the computer ID, for keys made for one PC', () => {
   const rep = remote.buildReport({ device: { id: 'x' }, machine: 'AAAA-BBBB-CCCC-DDDD', scan: { computer: {}, disks: [] }, alerts: [] });
   assert.equal(rep.machine, 'AAAA-BBBB-CCCC-DDDD');
 });
+
+// ---------------- 0.19.10 re-audit T4 ----------------
+test('T4: updates signed with any listed certificate are accepted (to move to a new certificate)', () => {
+  const OLD = 'AB12CD34EF56AB12CD34EF56AB12CD34EF56AB12', NEW = '1111111111222222222233333333334444444444';
+  const pin = { thumbprints: [OLD, NEW.toLowerCase()] };
+  assert.equal(secure.checkUpdateSignature(`UnknownError|${OLD}`, pin), null);
+  assert.equal(secure.checkUpdateSignature(`Valid|${NEW}`, pin), null);
+  assert.equal(secure.checkUpdateSignature('Valid|0000000000000000000000000000000000000000', pin), 'not signed by PLANET');
+  assert.equal(secure.checkUpdateSignature(`HashMismatch|${NEW}`, pin), 'signature HashMismatch');
+  // The 0.19.9 file form still works; junk entries are ignored; an empty list checks nothing (unsigned build).
+  assert.equal(secure.checkUpdateSignature(`Valid|${OLD}`, { thumbprint: OLD }), null);
+  assert.deepEqual(secure.pinnedThumbprints({ thumbprints: ['', 'xyz', ` ${NEW} `] }), [NEW]);
+  assert.equal(secure.checkUpdateSignature('NotSigned|', { thumbprints: [] }), null);
+});
+
+test('T4: CI writes the thumbprint list, and the updater reports a refused update', () => {
+  const yml = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'build.yml'), 'utf8');
+  assert.match(yml, /thumbprints = /);
+  assert.match(yml, /CODESIGN_NEXT_THUMBPRINTS/);
+  const upd = fs.readFileSync(path.join(__dirname, '..', 'app', 'core', 'updater.js'), 'utf8');
+  assert.match(upd, /update\.log/);
+  assert.match(upd, /签名不对/);
+});

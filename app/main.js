@@ -28,6 +28,7 @@ const sensors = require('./core/sensors');
 const disksafe = require('./core/disksafe');
 const { readJson, writeJsonSafe } = require('./core/jsonfile');
 const { fileCache } = require('./core/filecache');
+const tasks = require('./core/tasks');
 const secure = require('./core/secure');
 
 let win = null;
@@ -84,6 +85,7 @@ function cleanLeftovers(disks) {
 }
 
 // opts.noWake (M3): drives that are asleep are not woken up to read SMART (they come back as { standby: true }).
+let helpersAlive = 0;   // T5
 function scanDisksOnly(opts = {}) {
   return new Promise((resolve) => {
     const exe = helperPath();
@@ -104,7 +106,14 @@ function scanDisksOnly(opts = {}) {
     }
     // J3: one line per disk; a disk that hangs is reported by the helper as { hung: true } after 10 s. If the helper
     // itself is stuck, keep the disks already read instead of showing "no drives".
+    // T5: helpers stuck in the kernel stay alive after kill(); do not pile up more of them.
+    if (!tasks.canStartHelper(helpersAlive)) return resolve(disksafe.lineCollector().result('timeout'));
     const child = spawn(exe, ['--lines', ...(opts.noWake ? ['--nowake'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    helpersAlive++;
+    let gone = false;
+    const exited = () => { if (!gone) { gone = true; helpersAlive--; } };
+    child.once('exit', exited);
+    child.once('error', exited);   // could not start: no process left behind
     const parser = disksafe.lineCollector();
     let done = false;
     const end = (why) => {
@@ -542,9 +551,11 @@ async function queryTaskUser() {
   if (out && out.startsWith('user:') && out.length > 5) return out.slice(5);
   // R10: PowerShell blocked by policy or too slow: ask schtasks instead.
   return new Promise((resolve) => {
-    execFile('schtasks.exe', ['/Query', '/TN', MONITOR_TASK, '/XML'], { windowsHide: true, encoding: 'utf8', timeout: 15000 }, (err, xml) => {
-      if (err) return resolve(/cannot find|找不到|不存在/i.test(String(err.message) + String(xml || '')) ? '' : null);
-      resolve((String(xml).match(/<UserId>([^<]*)<\/UserId>/) || [])[1] || null);
+    // T7: schtasks writes in the console code page (CP936 on Chinese Windows): switch it to UTF-8 first.
+    const [file, args, o] = tasks.schtasksQuery(MONITOR_TASK);
+    execFile(file, args, o, (err, xml) => {
+      if (err) return resolve(tasks.taskMissing(String(err.message) + String(xml || '')) ? '' : null);
+      resolve(tasks.taskUserFromXml(xml));
     });
   });
 }
@@ -734,9 +745,12 @@ function refreshTrayMenu() {
         message: L('把目前的硬盘状态设为新的基准？', 'Make the current drive state the new baseline?'),
         detail: L('之后只会在比目前更差时才提醒。一般只在换硬盘或维修后使用。', 'Alerts will only come when things get worse than now. Use this after replacing or repairing a drive.') });
       if (r.response !== 0) return;
-      const scan = await scanDisksOnly();
-      const m = loadMonitor();
-      saveMonitor({ ...m, disks: monitor.rebase(m, scan).disks });
+      // T8: under the monitor lock, so a background check running at the same time cannot overwrite it (or be overwritten).
+      await withMonitorLock(async () => {
+        const scan = await scanDisksOnly();
+        const m = loadMonitor();
+        saveMonitor({ ...m, disks: monitor.rebase(m, scan).disks });
+      });
     } },
     { label: L('退出监控', 'Quit monitor'), click: async () => {
       const r = await dialog.showMessageBox({ type: 'question', buttons: [L('只是这次', 'Just this time'), L('以后都不要监控', 'Turn monitoring off'), L('取消', 'Cancel')], cancelId: 2, title: 'smartCheck',
@@ -787,6 +801,8 @@ ipcMain.handle('monitor:taskInfo', async () => {
   const [task, who] = await Promise.all([queryTaskUser(), signedInUser()]);
   return { task, user: who.user, admin: who.admin };
 });
+// T6: Settings > "改成这个账号": the background monitor starts for the account signed in now.
+ipcMain.handle('monitor:retarget', async () => { const ok = await setMonitorTask(true); return { ok, task: await queryTaskUser() }; });
 ipcMain.handle('history:get', () => history.load(historyFile()));
 ipcMain.handle('license:get', () => ({ ...license.status(licenseFile()), remoteUrl: remoteUrl(), builtInUrl: !!REMOTE_URL, last: remoteLast }));
 ipcMain.handle('license:set', (_e, key) => {
@@ -809,8 +825,12 @@ ipcMain.handle('settings:save', (_e, v) => {
     const on = v.monitorOn === '1';
     const was = loadMonitor().enabled !== false;
     if (on !== was) saveMonitor({ ...loadMonitor(), enabled: on });
-    // Saving with the monitor on (re)creates the logon task for the signed-in account (also when it went missing).
-    if (on) setMonitorTask(true); else if (was) setMonitorTask(false);
+    // T6: the logon task is only (re)created when the monitor was just turned on or the task went missing; not on every
+    // save (that moved it to whoever was signed in). Settings has a button to move it to the signed-in account.
+    (async () => {
+      const what = tasks.saveTouchesTask({ on, was, task: on && was ? await queryTaskUser() : undefined });
+      if (what === 'create') await setMonitorTask(true); else if (what === 'delete') await setMonitorTask(false);
+    })().catch(() => {});
     if (!on) { stopMonitorTimers(); if (tray) { tray.destroy(); tray = null; } }
     delete v.monitorOn;
   }

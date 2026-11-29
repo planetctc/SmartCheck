@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('smartdisk', {
   taskResults: () => ipcRenderer.invoke('task:results'),
   monitorState: () => ipcRenderer.invoke('monitor:get'),
   monitorTaskInfo: () => ipcRenderer.invoke('monitor:taskInfo'),
+  monitorRetarget: () => ipcRenderer.invoke('monitor:retarget'),
   history: () => ipcRenderer.invoke('history:get'),
   license: () => ipcRenderer.invoke('license:get'),
   setLicense: (key) => ipcRenderer.invoke('license:set', key),

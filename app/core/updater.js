@@ -16,15 +16,30 @@ const secure = require('./secure');
 function signerPin() {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'signer.json'), 'utf8')); } catch { return null; }
 }
+// T4: a refused update used to fail silently, forever. The reason is now written to update.log and shown: in the
+// "检查更新" dialog and under the scan time.
+let sigRefused = '';
+function logUpdate(msg) {
+  try {
+    const f = path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'update.log');
+    fs.appendFileSync(f, `${new Date().toISOString()} ${msg}\n`);
+  } catch {}
+}
 function verifyPlanetSignature(_publisherNames, file) {
   const pin = signerPin();
-  if (!pin || !pin.thumbprint) return Promise.resolve(null);
+  if (!secure.pinnedThumbprints(pin).length) return Promise.resolve(null);
   return new Promise((resolve) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       `$s = Get-AuthenticodeSignature -LiteralPath '${String(file).replace(/'/g, "''")}'; "$($s.Status)|$($s.SignerCertificate.Thumbprint)"`],
-    { windowsHide: true, timeout: 60000 }, (err, out) => resolve(err ? 'cannot check the signature' : secure.checkUpdateSignature(out, pin)));
+    { windowsHide: true, timeout: 60000 }, (err, out) => {
+      const why = err ? 'cannot check the signature (PowerShell blocked or too slow)' : secure.checkUpdateSignature(out, pin);
+      sigRefused = why || '';
+      if (why) logUpdate(`update refused: ${why} (${String(out || '').trim()})`);
+      resolve(why);
+    });
   });
 }
+const SIG_MSG = () => L('更新文件的签名不对，为了安全没有安装。请联系 PLANET。', 'The update file is not signed correctly, so it was not installed for safety. Please contact PLANET.');
 
 let updater = null;
 let downloading = false;
@@ -94,7 +109,17 @@ function getUpdater() {
       status('ready', { version: info.version });
       if (showDialog) { showDialog = false; askRestart(info.version); }
     });
-    autoUpdater.on('error', () => { downloading = false; if (showDialog) status('error'); showDialog = false; });
+    autoUpdater.on('error', (e) => {
+      downloading = false;
+      if (sigRefused) {   // T4
+        status('error', { signature: true });
+        if (showDialog) { const w = liveWin(); const o = { type: 'warning', title: 'smartCheck', message: SIG_MSG(), detail: sigRefused }; w ? dialog.showMessageBox(w, o) : dialog.showMessageBox(o); }
+      } else {
+        logUpdate(`update error: ${String(e && e.message || e).slice(0, 300)}`);
+        if (showDialog) status('error');
+      }
+      showDialog = false;
+    });
     updater = autoUpdater;
   } catch { updater = false; }
   return updater;
@@ -116,6 +141,8 @@ async function checkUpdate(win, manual) {
     const r = await u.checkForUpdates();
     const info = r && r.updateInfo;
     const newer = info && info.version && isNewer(info.version);
+    // T4: the tray already downloaded this version and it was refused: say so instead of offering it again.
+    if (newer && manual && sigRefused) { sigRefused = ''; await say('warning', SIG_MSG(), L('会重新下载一次再检查。', 'It will be downloaded and checked once more.')); }
     if (!newer) { if (manual) say('info', L(`已经是最新版本（${app.getVersion()}）。`, `You have the latest version (${app.getVersion()}).`)); return { ok: true, latest: true }; }
     if (downloadedVer === info.version) { await askRestart(info.version); return { ok: true }; }
     if (!manual && info.version === laterVer) return { ok: true };
