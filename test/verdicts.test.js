@@ -179,3 +179,17 @@ test('J8: a different last result is accepted even if "running" was never seen',
   assert.equal(ds.selfTestAccept(started, { ok: true, running: false, last: { type: 'short', result: 'passed', hours: 5 } }), true);
   assert.equal(ds.selfTestAccept(undefined, { ok: true, running: false, last: {} }), false);
 });
+
+// ---------------- 0.19.8 review R5 ----------------
+test('R5: a hot NVMe still lists its media errors and wear, and is not "heat only"', () => {
+  const d = { index: 0, model: 'NV', serial: 'N1', bus: 'nvme', smartOk: true,
+    nvme: { criticalWarning: 0x02, temperatureC: 84, availableSpare: 100, spareThreshold: 10, percentageUsed: 92, mediaErrors: 3,
+      dataUnitsRead: 1, dataUnitsWritten: 1, hostReads: 1, hostWrites: 1, controllerBusyMinutes: 1, powerCycles: 1, powerOnHours: 1, unsafeShutdowns: 0, errorLogEntries: 0 } };
+  const s = evaluate(d);
+  assert.equal(s.status, 'warn');
+  assert.equal(s.heatOnly, false);
+  assert.ok(s.reasons.some(r => /介质错误|Media errors/.test(r)));
+  assert.ok(s.reasons.some(r => /90%/.test(r)));
+  const cool = evaluate({ ...d, nvme: { ...d.nvme, criticalWarning: 0x02, mediaErrors: 0, percentageUsed: 10 } });
+  assert.equal(cool.heatOnly, true);
+});

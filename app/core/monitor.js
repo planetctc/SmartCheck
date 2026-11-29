@@ -3,13 +3,21 @@
 // Pure logic, no Electron: main.js stores the state in %ProgramData%\smartDisk\monitor.json.
 
 const { L } = require('../renderer/i18n');
+const crypto = require('crypto');
 const { failBits } = require('./nvmebits');
 
 const HEALTH_DROP = 2;          // default: alert when health falls this many points (e.g. 100 -> 98)
 const HOT_REPEAT_MS = 24 * 3600 * 1000;
 const RANK = { good: 0, unknown: 0, warn: 1, bad: 2 };
+const MISS_ALERT_MS = 24 * 3600 * 1000;      // M1: "not responding / gone" at most once a day per disk
+const MISS_CHECKS = 2;                       // M1: gone on two checks in a row (about 30 minutes)
+const SETTLED_MS = 3 * 24 * 3600 * 1000;     // M1: only a drive that has been in this PC for 3 days can go "missing"
+                                             //     (drives tested on the shop's own bench come and go all day)
+const FORGET_MS = 90 * 24 * 3600 * 1000;     // M7: forget USB / serial-less disks not seen for 90 days
+const OUTBOX_MAX = 50;                       // M2: undelivered alerts kept for the shop
 
-function diskKey(d) { return d.serial || `${d.model}#${d.index}`; }
+// M7: a disk without a serial is keyed by model + size, not by its PhysicalDrive number (that changes with the port).
+function diskKey(d) { return d.serial || `${d.model}#${d.sizeBytes || 0}`; }
 function rawOf(d, id) { return d.ata?.attributes?.find(a => a.id === id)?.raw ?? 0; }
 
 // Hot limits by drive type.
@@ -35,22 +43,61 @@ const DAMAGE_TEXT = () => ({
   media: L('介质错误', 'Media errors'), critical: L('NVMe 严重警告', 'NVMe critical warning'),
 });
 
-// state: { disks: { [key]: { model, baseline, ack, hotCount, lastHotAlert } } }
-// Returns { state, alerts: [{ key, model, letters, kind, text }] }.
+// state: { disks: { [key]: entry }, outbox: [alert] }
+//   entry: { v: 2, model, bus, sizeBytes, noSerial, letters, baseline, ack, hotCount, lastHotAlert,
+//            firstSeen, lastSeen, missCount, wasOk, lastMissAlert }
+// Returns { state, alerts: [{ id, key, model, letters, kind, severity, text, repeat? }] }.
+//   repeat: true = an earlier alert the shop has not received yet (M2): send it again, do not pop it up again.
 // lim: { drop, hdd, ssd, nvme } from Settings (limits.js); missing values use the defaults.
 function check(state, scan, now = Date.now(), lim = {}) {
   const minDrop = lim.drop ?? HEALTH_DROP;
   state = state && state.disks ? state : { disks: {} };
-  const alerts = [];
+  const outbox = Array.isArray(state.outbox) ? state.outbox : [];
+  const fresh = [];
+  const seen = new Set();
+  const hungCount = (scan.disks || []).filter(d => d.hung).length;
+  // R1: scan.stuck = the helper gave no answer at all (timed out with no drives): every settled drive "not responding".
+  const stuck = !!scan.stuck;
+  const newEntry = (d, cur) => ({ v: 2, model: d.model, baseline: cur, ack: cur, hotCount: 0, lastHotAlert: 0 });
+  const track = (e, d) => {   // M1 / M7 bookkeeping for a disk that is here
+    if (e.v !== 2 || e.firstSeen == null) e.firstSeen = now;
+    Object.assign(e, { v: 2, bus: d.bus, sizeBytes: d.sizeBytes, index: d.index, noSerial: !d.serial, lastSeen: now, missCount: 0 });
+    if ((d.letters || []).length) e.letters = d.letters;
+  };
+  const missAlert = (key, e, why) => {
+    if (now - (e.lastMissAlert || 0) <= MISS_ALERT_MS) return;
+    e.lastMissAlert = now;
+    const name = e.model || key;
+    fresh.push({ key, model: name, letters: e.letters || [], kind: 'missing', severity: 'bad',
+      text: [why === 'gone'
+        ? L(`硬盘 ${name} 不见了（电脑找不到这块硬盘），请马上备份资料并联系我们。`, `Drive ${name} has disappeared (the PC cannot find it). Back up your data now and contact us.`)
+        : L(`硬盘 ${name} 没有回应（读不到健康资料），请马上备份资料并联系我们。`, `Drive ${name} is not responding (its health data cannot be read). Back up your data now and contact us.`)] });
+  };
+
   for (const d of scan.disks || []) {
-    if (!d.smartOk || !d.summary || d.summary.health == null) continue;
+    if (d.hung) continue;   // no serial to match it by: handled with the missing disks below
     const key = diskKey(d);
-    const cur = snapshot(d);
     let e = state.disks[key];
-    if (!e) {   // first time this disk is seen: this is its baseline
-      state.disks[key] = { model: d.model, baseline: cur, ack: cur, hotCount: 0, lastHotAlert: 0 };
+    // M3: a sleeping drive was not woken up to be read: it is here, nothing to compare.
+    if (d.standby) { if (e) { track(e, d); seen.add(key); } continue; }
+    if (!d.smartOk || !d.summary || d.summary.health == null) {
+      // M1: a drive we know that is here but no longer answers SMART. A USB drive only when it answered before.
+      if (e && e.v === 2) {
+        seen.add(key);
+        Object.assign(e, { lastSeen: now, missCount: 0 });
+        if (d.bus !== 'usb' || e.wasOk) missAlert(key, e, 'mute');
+        e.wasOk = false;
+      }
       continue;
     }
+    const cur = snapshot(d);
+    seen.add(key);
+    if (!e) {   // first time this disk is seen: this is its baseline
+      e = state.disks[key] = newEntry(d, cur);
+      track(e, d); e.wasOk = true;
+      continue;
+    }
+    track(e, d); e.wasOk = true;
     const who = { key, model: d.model, letters: d.letters || [] };
     const ack = e.ack;
     const msgs = [];
@@ -68,8 +115,8 @@ function check(state, scan, now = Date.now(), lim = {}) {
       msgs.unshift(L(`硬盘状态变差：${cur.status === 'bad' ? '危险' : '需要注意'}（健康度 ${cur.health}%）`, `Drive condition got worse: ${cur.status === 'bad' ? 'bad' : 'caution'} (health ${cur.health}%)`));
     }
     if (msgs.length) {
-      alerts.push({ ...who, kind: 'health', severity: cur.status === 'bad' || grew.length ? 'bad' : 'warn', text: msgs });
-      e.ack = cur;   // next alert only when it gets worse again
+      fresh.push({ ...who, kind: 'health', severity: cur.status === 'bad' || grew.length ? 'bad' : 'warn', text: msgs });
+      e.ack = cur;   // next alert only when it gets worse again (the alert itself waits in the outbox until delivered)
     } else if (cur.health > (ack.health ?? 0)) {
       e.ack = { ...ack, health: cur.health };
     }
@@ -81,21 +128,76 @@ function check(state, scan, now = Date.now(), lim = {}) {
       e.hotCount = (e.hotCount || 0) + 1;
       if (e.hotCount >= 2 && now - (e.lastHotAlert || 0) > HOT_REPEAT_MS) {
         e.lastHotAlert = now;
-        alerts.push({ ...who, kind: 'hot', severity: 'warn', text: [L(`温度 ${t} °C，超过 ${hot} °C。请检查风扇和通风，避免长时间高温。`, `Temperature ${t} °C, above ${hot} °C. Check the fans and airflow; avoid running this hot for long.`)] });
+        fresh.push({ ...who, kind: 'hot', severity: 'warn', text: [L(`温度 ${t} °C，超过 ${hot} °C。请检查风扇和通风，避免长时间高温。`, `Temperature ${t} °C, above ${hot} °C. Check the fans and airflow; avoid running this hot for long.`)] });
       }
     } else e.hotCount = 0;
     e.model = d.model;
   }
-  return { state, alerts };
+
+  // M1: known drives that are not in this scan at all. Two checks in a row (a USB drive that was unplugged: never).
+  // R6: when drives in this scan stopped answering (hung) and no more drives are missing than hung, those are most
+  // likely the missing ones: "not responding" straight away. Otherwise every missing drive waits for the second check.
+  // M7: USB / serial-less drives not seen for 90 days are forgotten, so monitor.json does not keep growing.
+  const missing = [];
+  for (const [key, e] of Object.entries(state.disks)) {
+    if (seen.has(key)) continue;
+    if (e.v !== 2) continue;   // older entry without tracking (and possibly an old key): never alert on it
+    if (e.lastSeen == null) e.lastSeen = now;
+    if ((e.bus === 'usb' || e.noSerial) && now - e.lastSeen > FORGET_MS) { delete state.disks[key]; continue; }
+    e.missCount = (e.missCount || 0) + 1;
+    if (e.bus === 'usb' || e.lastSeen - (e.firstSeen ?? e.lastSeen) < SETTLED_MS) continue;
+    missing.push([key, e]);
+  }
+  const atOnce = hungCount > 0 && missing.length <= hungCount;
+  for (const [key, e] of missing) {
+    if (e.missCount >= MISS_CHECKS || atOnce) missAlert(key, e, hungCount || stuck ? 'mute' : 'gone');
+  }
+
+  // M2: every alert stays in the outbox until the shop has it (delivered()). Those still waiting go out again.
+  const repeats = outbox.map(a => ({ ...a, repeat: true }));
+  for (const a of fresh) { a.id = crypto.randomUUID(); a.at = new Date(now).toISOString(); }
+  state.outbox = [...outbox, ...fresh].slice(-OUTBOX_MAX);
+  return { state, alerts: [...repeats, ...fresh] };
+}
+
+// R2: a USB-SATA drive left asleep (--nowake) is only known by its USB bridge's name and serial, not the drive's own.
+// Give it back the identity of the one USB drive this PC knows with the same size (same port preferred), so the
+// monitor and the shop report see the same drive as when it is awake. Returns a new scan; the input is not changed.
+function resolveStandby(state, scan) {
+  if (!scan || !Array.isArray(scan.disks) || !state || !state.disks) return scan;
+  if (!scan.disks.some(d => d.standby && d.bus === 'usb')) return scan;
+  const present = new Set(scan.disks.filter(d => !d.standby).map(diskKey));
+  const used = new Set();
+  const disks = scan.disks.map(d => {
+    if (!d.standby || d.bus !== 'usb' || state.disks[diskKey(d)]) return d;
+    const cands = Object.entries(state.disks).filter(([k, e]) => e.v === 2 && e.bus === 'usb' && !present.has(k) && !used.has(k)
+      && Number(e.sizeBytes) === Number(d.sizeBytes));
+    const same = cands.filter(([, e]) => e.index === d.index);
+    const pick = same.length === 1 ? same[0] : cands.length === 1 ? cands[0] : null;
+    if (!pick) return d;
+    used.add(pick[0]);
+    const [k, e] = pick;
+    return { ...d, serial: e.noSerial ? '' : k, model: e.model || d.model };
+  });
+  return { ...scan, disks };
+}
+
+// M2: the shop received these alerts (or there is no shop to send to): stop sending them.
+function delivered(state, ids) {
+  if (!state || !Array.isArray(state.outbox)) return state;
+  const done = new Set(ids || []);
+  state.outbox = state.outbox.filter(a => !done.has(a.id));
+  return state;
 }
 
 // Make the current readings the new baseline (tray menu "以目前状态为基准").
-function rebase(state, scan) {
-  state = { disks: {} };
+function rebase(state, scan, now = Date.now()) {
+  state = { disks: {}, outbox: (state && state.outbox) || [] };
   for (const d of scan.disks || []) {
     if (!d.smartOk || !d.summary || d.summary.health == null) continue;
     const cur = snapshot(d);
-    state.disks[diskKey(d)] = { model: d.model, baseline: cur, ack: cur, hotCount: 0, lastHotAlert: 0 };
+    state.disks[diskKey(d)] = { v: 2, model: d.model, bus: d.bus, sizeBytes: d.sizeBytes, noSerial: !d.serial, letters: d.letters || [],
+      baseline: cur, ack: cur, hotCount: 0, lastHotAlert: 0, firstSeen: now, lastSeen: now, missCount: 0, wasOk: true };
   }
   return state;
 }
@@ -132,4 +234,4 @@ function checkSensors(state, sensors, now = Date.now(), lim = {}) {
   return { state, alerts };
 }
 
-module.exports = { check, checkSensors, rebase, diskKey };
+module.exports = { check, delivered, resolveStandby, checkSensors, rebase, diskKey };
