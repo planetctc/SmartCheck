@@ -1,6 +1,7 @@
 const { firmwareWarning } = require('./firmware');
 const { L } = require('../renderer/i18n');
 const { grade, refurbCheck } = require('./assess');
+const nvmeBits = require('./nvmebits');
 
 // Health rules shared by the UI and (later) the PDF report / remote HTTP endpoint.
 // Input: one disk object from smartdisk-helper JSON. Output: normalized summary.
@@ -71,14 +72,24 @@ function evaluateAta(disk) {
   let status = 'good';
   const reasons = [];
 
+  // J1: only a PRE-FAILURE attribute (flags bit 0) at or below its threshold means the drive is about to fail.
+  // An old-age attribute there means "worn" or "hot right now": a warning. Temperatures (190 airflow = 100 - °C on
+  // Seagate / WD, 194) never count here; heat is judged by the temperature limits in Settings and never lowers health.
   for (const a of attrs) {
     a.name = attrName(a.id);
     a.state = 'ok';
+    if (TEMP_IDS.includes(a.id)) continue;
     if (a.threshold > 0 && a.current <= a.threshold) {
-      a.state = 'bad'; status = 'bad';
-      reasons.push(L(`${a.name} 低于阈值`, `${a.name} below threshold`));
+      if (a.flags & 1) {
+        a.state = 'bad'; status = 'bad';
+        reasons.push(L(`${a.name} 低于阈值`, `${a.name} below threshold`));
+      } else {
+        a.state = 'warn'; if (status === 'good') status = 'warn';
+        reasons.push(L(`${a.name} 已达到寿命阈值`, `${a.name} has reached its wear threshold`));
+      }
     }
   }
+  let reallocCut = 0;
   for (const id of CRITICAL_RAW) {
     const a = byId[id];
     if (a && a.raw > 0) {
@@ -87,10 +98,13 @@ function evaluateAta(disk) {
       const failing = id === 197 || id === 198 || a.raw >= REALLOC_BAD;
       a.state = failing ? 'bad' : a.state === 'ok' ? 'warn' : a.state;
       if (failing) status = 'bad'; else if (status === 'good') status = 'warn';
-      health -= Math.min(40, 5 + a.raw);   // tweak to taste
+      const cut = Math.min(40, 5 + a.raw);   // tweak to taste
+      // 5 and 196 count the same reallocated sectors two ways: take the larger one, once.
+      if (id === 5 || id === 196) reallocCut = Math.max(reallocCut, cut); else health -= cut;
       reasons.push(`${a.name}: ${a.raw}`);
     }
   }
+  health -= reallocCut;
   // Reported uncorrectable errors (187): reads the drive could not fix.
   if (byId[187]?.raw > 0) {
     if (byId[187].state === 'ok') byId[187].state = 'warn';
@@ -121,7 +135,10 @@ function evaluateNvme(disk) {
   const n = disk.nvme;
   let status = 'good';
   const reasons = [];
-  if (n.criticalWarning) { status = 'bad'; reasons.push(L('严重警告位', 'Critical warning bits') + `: 0x${n.criticalWarning.toString(16)}`); }
+  // J2: only the failure bits make the drive "bad"; the temperature bit (0x02) is a heat warning.
+  const fail = nvmeBits.failBits(n.criticalWarning), warnText = nvmeBits.warningTexts(n.criticalWarning).join(L('；', '; '));
+  if (fail) { status = 'bad'; reasons.push(L('NVMe 严重警告：', 'NVMe critical warning: ') + nvmeBits.warningTexts(fail).join(L('；', '; '))); }
+  if (n.criticalWarning & nvmeBits.TEMP_BIT) { if (status === 'good') status = 'warn'; reasons.push(L('温度超过硬盘自己的警告值', 'Temperature above the drive\'s own warning limit')); }
   if (n.availableSpare < n.spareThreshold) { status = 'bad'; reasons.push(L('备用空间低于阈值', 'Available spare below threshold')); }
   if (n.mediaErrors > 0 && status === 'good') { status = 'warn'; reasons.push(L('介质错误', 'Media errors') + `: ${n.mediaErrors}`); }
   if (n.percentageUsed >= 100) { status = 'bad'; reasons.push(L('寿命已用完（100%）', 'Rated life used up (100%)')); }
@@ -130,7 +147,7 @@ function evaluateNvme(disk) {
   const tb = units => (units * 512000 / 1e12).toFixed(2) + ' TB'; // 1 unit = 1000 * 512 bytes
   const st = v => (v === 'bad' ? 'bad' : v === 'warn' ? 'warn' : 'ok');
   const rows = [
-    ['01', L('严重警告', 'Critical warning'), n.criticalWarning, n.criticalWarning ? 'bad' : 'ok'],
+    ['01', L('严重警告', 'Critical warning'), n.criticalWarning ? `${warnText} (0x${n.criticalWarning.toString(16)})` : L('没有', 'None'), fail ? 'bad' : n.criticalWarning ? 'warn' : 'ok'],
     ['02', L('温度', 'Temperature'), `${n.temperatureC} °C`, n.temperatureC >= 70 ? 'warn' : 'ok'],
     ['03', L('可用备用空间', 'Available spare'), `${n.availableSpare} %`, n.availableSpare < n.spareThreshold ? 'bad' : 'ok'],
     ['04', L('备用空间阈值', 'Spare threshold'), `${n.spareThreshold} %`, 'ok'],
@@ -148,7 +165,10 @@ function evaluateNvme(disk) {
   ].map(([id, name, value, state]) => ({ id, name, value, state: st(state) }));
 
   const health = clamp(100 - n.percentageUsed);
+  // Only "warn" because it is hot right now: the monitor's own overheating alert covers it, not a health alert.
+  const heatOnly = status === 'warn' && reasons.length === 1 && (n.criticalWarning & nvmeBits.TEMP_BIT) !== 0;
   return {
+    heatOnly,
     health: status === 'bad' ? Math.min(health, 10) : health,
     status, reasons,
     temperatureC: n.temperatureC,
@@ -203,7 +223,10 @@ function dramInfo(disk) {
 function clamp(v) { return Math.max(0, Math.min(100, Math.round(v))); }
 
 function evaluate(disk) {
-  const base = !disk.smartOk
+  // J3: a drive that did not answer within 10 s is a strong sign it is failing (healthy drives answer at once).
+  const base = disk.hung
+    ? { health: null, status: 'bad', hung: true, reasons: [L('硬盘没有回应（读取超时），可能快坏了，请先备份资料', 'The drive is not responding (read timed out); it may be failing, back up its data first')], temperatureC: null, rows: [] }
+    : !disk.smartOk
     ? { health: null, status: 'unknown', reasons: [disk.error || L('无法读取 SMART', 'SMART could not be read')], temperatureC: null, rows: [] }
     : disk.nvme ? evaluateNvme(disk) : evaluateAta(disk);
   base.link = linkInfo(disk);

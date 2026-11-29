@@ -90,4 +90,46 @@ function closeAction(task) {
   return 'ask';
 }
 
-module.exports = { diskId, sameDisk, isProtected, capacityReserve, checkTask, helperArgs, finalStatus, leftoverPaths, closeAction };
+// J3: collects the helper's --lines output. push(text) returns true once the "end" line arrived. result(why) gives
+// the usual scan shape; without the end line it keeps the disks read so far and marks the scan partial.
+// An old helper that ignores --lines prints the whole JSON at once: that is accepted too.
+function lineCollector() {
+  let buf = '', ended = false, whole = null, head = { version: 1 };
+  const disks = [];
+  const take = (line) => {
+    line = line.trim();
+    if (!line) return;
+    let j; try { j = JSON.parse(line); } catch { return; }
+    if (Array.isArray(j.disks)) { whole = j; ended = true; return; }
+    if (j.type === 'disk') { const { type, ...d } = j; disks.push(d); }
+    if (j.type === 'end') { const { type, ...h } = j; head = { ...head, ...h }; ended = true; }
+  };
+  return {
+    push(text) {
+      buf += text;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) { take(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
+      return ended;
+    },
+    result(why) {
+      if (!ended && buf) { take(buf); buf = ''; }
+      if (whole) return whole;
+      const out = { ...head, disks: [...disks].sort((a, b) => a.index - b.index) };
+      if (!ended) { out.partial = true; out.error = why || 'no end line'; }
+      return out;
+    },
+  };
+}
+
+// J8: some drives take a moment to show "running" after a self-test is started; the first status read then still
+// shows the PREVIOUS test as the last result. Accept a result only after this test was seen running, or when the
+// last result differs from the one there was when it was started.
+//   started: { what, before } kept when the test was started (before = JSON of the last result at that moment)
+function selfTestAccept(started, st) {
+  if (!started || !st || !st.ok) return false;
+  if (st.running) { started.sawRunning = true; return false; }
+  if (!st.last) return false;
+  return !!started.sawRunning || JSON.stringify(st.last) !== started.before;
+}
+
+module.exports = { selfTestAccept, lineCollector, diskId, sameDisk, isProtected, capacityReserve, checkTask, helperArgs, finalStatus, leftoverPaths, closeAction };

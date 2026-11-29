@@ -7,6 +7,9 @@
 //
 // Usage: smartdisk-helper.exe            -> JSON for all disks on stdout
 //        smartdisk-helper.exe --pretty   -> same, indented
+//        smartdisk-helper.exe --lines    -> one {"type":"disk",...} line per disk as soon as it is read, then
+//                                           {"type":"end"}. Every disk is read in its own thread; one that has not
+//                                           answered after 10 s is printed as {"hung":true} and not waited for (J3).
 //        smartdisk-helper.exe bench X [MiB] / scan N  -> see disktests.cpp
 //        smartdisk-helper.exe selftest N short|long|abort|status -> see selftest.cpp
 //        smartdisk-helper.exe capacity X / erase N <serial> <sizeBytes> [auto|zero|nvme] [allowboot] -> see disktools.cpp
@@ -37,6 +40,8 @@ DEFINE_DEVPROPKEY(SD_PciMaxLinkWidth,     0x3ab22e31, 0x8264, 0x4b4e, 0x9a, 0xf5
 #include <sstream>
 #include <memory>
 #include <map>
+#include <atomic>
+#include <thread>
 #include "protect.h"
 
 // ---------- tiny JSON writer ----------
@@ -600,6 +605,90 @@ int runErase(int argc, char** argv);
 int runStress(int argc, char** argv);   // stress.cpp
 int runMemTest(int argc, char** argv);  // memtest.cpp
 
+// ---------- --lines: each disk in its own thread, with a watchdog (J3) ----------
+// A failing hard drive is exactly the one that hangs: one command can take tens of seconds while the driver resets
+// the port. Reading the disks one after another let a single such drive time the whole scan out, and the app then
+// showed "no drives". Now each disk is printed as soon as it is read, and a disk that does not answer is reported.
+namespace {
+struct Slot { Disk d; std::atomic<int> state{ 0 }; };   // 0 opening, 1 open + reading, 2 done, 3 no such disk
+Slot g_slots[32];
+std::atomic<bool> g_denied{ false };
+
+void readOne(int i) {
+    wchar_t path[64]; swprintf_s(path, L"\\\\.\\PhysicalDrive%d", i);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { if (GetLastError() == ERROR_ACCESS_DENIED) g_denied = true; g_slots[i].state = 3; return; }
+    g_slots[i].state = 1;
+    Disk d; d.index = i;
+    STORAGE_BUS_TYPE bus;
+    queryDescriptor(h, d, bus);
+    querySize(h, d);
+    if (d.bus == "nvme") { readNvmeIdentify(h, d); readNvme(h, d); }
+    else if (d.bus == "usb") readUsb(h, d);
+    else readSata(h, d);
+    CloseHandle(h);
+    g_slots[i].d = d;
+    g_slots[i].state.store(2, std::memory_order_release);
+}
+
+void printLine(const std::string& s) { fputs(s.c_str(), stdout); fputc('\n', stdout); fflush(stdout); }
+
+std::string diskLine(const Disk& d) {
+    std::ostringstream o; writeDisk(o, d, "");
+    return "{\"type\":\"disk\"," + o.str().substr(1);   // writeDisk starts with {"index":...
+}
+} // namespace
+
+static int runLines() {
+    const ULONGLONG start = GetTickCount64(), WATCHDOG_MS = 10000;
+    for (int i = 0; i < 32; ++i) std::thread(readOne, i).detach();
+    // Letters, boot / system protection: from the volumes, not from the disks themselves, so done here meanwhile.
+    std::vector<Disk> meta(32);
+    for (int i = 0; i < 32; ++i) meta[i].index = i;
+    assignLetters(meta);
+    auto prot = diskProtection();
+    const bool unknown = prot.count(-1) && !prot[-1].reasons.empty();
+    auto addMeta = [&](Disk& d) {
+        d.letters = meta[d.index].letters;
+        auto it = prot.find(d.index);
+        if (it != prot.end()) { d.protectReasons = it->second.reasons; d.bootPart = it->second.bootPart; }
+        if (unknown) d.protectReasons.push_back("unknown");
+    };
+    bool printed[32]{};
+    for (;;) {
+        bool all = true;
+        for (int i = 0; i < 32; ++i) {
+            if (printed[i]) continue;
+            const int st = g_slots[i].state.load(std::memory_order_acquire);
+            if (st == 3) { printed[i] = true; continue; }
+            if (st == 2) {
+                Disk d = g_slots[i].d;
+                addMeta(d);
+                std::vector<Disk> one{ d };
+                assignPcieLinks(one);
+                printLine(diskLine(one[0]));
+                printed[i] = true;
+                continue;
+            }
+            all = false;
+        }
+        if (all || GetTickCount64() - start > WATCHDOG_MS) break;
+        Sleep(30);
+    }
+    // Still not answering after 10 s: report it, do not wait for it.
+    for (int i = 0; i < 32; ++i) {
+        if (printed[i]) continue;
+        Disk d; d.index = i; d.bus = "other"; d.error = "timeout";
+        addMeta(d);
+        std::string line = diskLine(d);
+        line.insert(line.size() - 1, ",\"hung\":true");
+        printLine(line);
+    }
+    printLine(std::string("{\"type\":\"end\",\"version\":1,\"elevated\":") + (g_denied ? "false" : "true") + "}");
+    CloseHandle(GetStdHandle(STD_OUTPUT_HANDLE));
+    ExitProcess(0);   // a hung disk thread can never finish: do not wait for it
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "bench") return runBench(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "scan") return runScan(argc, argv);
@@ -608,6 +697,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "erase") return runErase(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "stress") return runStress(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "memtest") return runMemTest(argc, argv);
+    if (argc > 1 && std::string(argv[1]) == "--lines") return runLines();
     bool pretty = argc > 1 && std::string(argv[1]) == "--pretty";
     std::vector<Disk> disks;
     bool anyAccessDenied = false;

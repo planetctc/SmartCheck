@@ -3,6 +3,7 @@
 // Pure logic, no Electron: main.js stores the state in %ProgramData%\smartDisk\monitor.json.
 
 const { L } = require('../renderer/i18n');
+const { failBits } = require('./nvmebits');
 
 const HEALTH_DROP = 2;          // default: alert when health falls this many points (e.g. 100 -> 98)
 const HOT_REPEAT_MS = 24 * 3600 * 1000;
@@ -16,13 +17,15 @@ function hotLimit(d, lim = {}) { return d.bus === 'nvme' ? lim.nvme ?? 80 : d.rp
 
 // Counters that only go up when the drive is physically failing.
 function damage(d) {
-  if (d.nvme) return { media: d.nvme.mediaErrors || 0, critical: d.nvme.criticalWarning || 0 };
+  // J2: only the failure bits; the temperature bit (0x02) comes and goes with load and is not damage.
+  if (d.nvme) return { media: d.nvme.mediaErrors || 0, critical: failBits(d.nvme.criticalWarning) };
   return { realloc: rawOf(d, 5), pending: rawOf(d, 197), uncorrectable: rawOf(d, 198) };
 }
 
 function snapshot(d) {
   const s = d.summary || {};
-  return { health: s.health, status: s.status, damage: damage(d), at: new Date().toISOString() };
+  // J2: an NVMe that is only over its own temperature warning is not "worse" (overheating has its own alert below).
+  return { health: s.health, status: s.heatOnly ? 'good' : s.status, damage: damage(d), at: new Date().toISOString() };
 }
 
 const DAMAGE_TEXT = () => ({

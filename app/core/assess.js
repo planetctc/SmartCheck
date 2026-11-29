@@ -1,6 +1,7 @@
 // Buyback grade (收购评级) and refurbished-drive check (翻新盘识别) from SMART / NVMe data.
 // Pure logic: input is a helper disk object plus its health summary; the surface-scan result is applied later.
 const { L } = require('../renderer/i18n');
+const { failBits } = require('./nvmebits');
 
 function raw(d, id) { return d.ata?.attributes?.find(a => a.id === id)?.raw; }
 const isHdd = d => d.rpm > 1;
@@ -50,7 +51,7 @@ function grade(d, s, scanBad = 0) {
   if (d.nvme) {
     const n = d.nvme, tb = writtenTb(d), share = tb / ratedTbw(d);
     if (n.mediaErrors > 0) why.D.push(L(`介质错误 ${n.mediaErrors}`, `${n.mediaErrors} media errors`));
-    if (n.criticalWarning) why.D.push(L('NVMe 严重警告', 'NVMe critical warning'));
+    if (failBits(n.criticalWarning)) why.D.push(L('NVMe 严重警告', 'NVMe critical warning'));   // J2: not the temperature bit
     if (s.health < 50) why.D.push(L(`寿命只剩 ${s.health}%`, `Only ${s.health}% life left`));
     else if (s.health < 80) why.C.push(L(`寿命剩 ${s.health}%`, `${s.health}% life left`));
     else if (s.health < 95) why.B.push(L(`寿命剩 ${s.health}%`, `${s.health}% life left`));

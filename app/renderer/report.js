@@ -141,18 +141,24 @@ function systemSection(sys) {
   // Burn-in, memory test and full battery report, when they were run before printing.
   const pc = TESTS.pc || {};
   const on = f => String(SETTINGS?.['f_' + f] ?? '1') !== '0';
-  const bn = pc.burn, br = bn?.result;
+  const vramGb = mb => (mb >= 1024 ? Math.round(mb / 102.4) / 10 + ' GB' : mb + ' MB');
+  const when = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString(window.I18N.getLang() === 'en' ? 'en-GB' : 'zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }); };
+  // J4: a burn-in from an earlier session (restored after a restart) is more than a day old: not this inspection.
+  const stale = r => r?.finishedAt && Date.now() - new Date(r.finishedAt).getTime() > 24 * 3600 * 1000;
+  const bn = stale(pc.burn) ? null : pc.burn, br = bn?.result;
   if (br && on('burn')) {
     const V = { pass: ['ok', B('通过', 'Pass')], warn: ['warn', B('需要注意', 'Caution')], fail: ['bad', B('不通过', 'Fail')], canceled: ['', B('未完成', 'Not finished')] }[br.verdict] || ['', ''];
     rows.push([B('烤机测试', 'Burn-in'), `<b class="${V[0]}">${V[1]}</b> · ${Math.round((br.seconds || 0) / 60)} ${L('分钟', 'min')}${bn.cpu === false ? L(' · 显卡', ' · GPU') : bn.gpu ? ' · CPU + GPU' : ' · CPU'}${bn.cpu !== false && bn.level === 'high' ? L(' · 高强度', ' · high intensity') : bn.level === 'std' ? L(' · 标准', ' · standard') : ''}`
       + `<span class="sub">${[br.cpuMax != null ? `CPU ${L('最高', 'max')} ${br.cpuMax} °C` : '', bn.gpu && br.gpuMax != null ? `GPU ${L('最高', 'max')} ${br.gpuMax} °C` : '',
         br.clockStart ? `${br.clockStart} → ${br.clockEnd || '-'} MHz` : '',
-        bn.gpu && br.vram && !br.vram.errors ? L(`显存检测 ${br.vram.testedMB >= 1024 ? Math.round(br.vram.testedMB / 102.4) / 10 + ' GB' : br.vram.testedMB + ' MB'} 没有错误`, `VRAM check ${br.vram.testedMB >= 1024 ? Math.round(br.vram.testedMB / 102.4) / 10 + ' GB' : br.vram.testedMB + ' MB'} no errors`) : '',
+        // J4: only say "no errors" when at least one VRAM round was compared. P4 wording: about 70 % of VRAM, as much as it could hold.
+        bn.gpu && br.vram && !br.vram.errors && br.vram.rounds > 0 ? L(`显存检测（尽量占用约 70%）${vramGb(br.vram.testedMB)} · ${br.vram.rounds} 轮 · 没有错误`, `VRAM check (about 70% where possible) ${vramGb(br.vram.testedMB)} · ${br.vram.rounds} round(s) · no errors`) : '',
+        bn.finishedAt ? L(`完成于 ${when(bn.finishedAt)}`, `finished ${when(bn.finishedAt)}`) : '',
         ...(br.reasons || [])].filter(Boolean).map(esc).join(' · ')}</span>`]);
   }
   const mm = pc.mem;
-  if (mm && on('memtest')) rows.push([B('内存测试', 'Memory test'), mm.errors ? `<b class="bad">${L(`发现 ${mm.errors} 个错误`, `${mm.errors} errors`)}</b>` : `<b class="ok">${B('没有错误', 'No errors')}</b>`
-    + `<span class="sub">${L(`测了 ${Math.round(mm.testedBytes / 1024 ** 3 * 10) / 10} GB · ${mm.passes} 遍`, `${Math.round(mm.testedBytes / 1024 ** 3 * 10) / 10} GB tested · ${mm.passes} pass(es)`)}</span>`]);
+  if (mm && on('memtest') && mm.testedBytes >= 256 * 1024 ** 2) rows.push([B('内存测试', 'Memory test'), mm.errors ? `<b class="bad">${L(`发现 ${mm.errors} 个错误`, `${mm.errors} errors`)}</b>` : `<b class="ok">${B('没有错误', 'No errors')}</b>`
+    + `<span class="sub">${L(`测了 ${Math.round(mm.testedBytes / 1024 ** 3 * 10) / 10} GB · ${mm.passes} 遍`, `${Math.round(mm.testedBytes / 1024 ** 3 * 10) / 10} GB tested · ${mm.passes} pass(es)`)}${mm.partlyLocked ? L(' · 部分内存没有锁定，可能测到页面文件', ' · part of the memory was not locked (the page file may have been tested)') : ''}</span>`]);
   const bt = pc.battery;
   if (bt && on('battery')) {
     const hm = m => (m == null ? '-' : `${Math.floor(m / 60)}h ${m % 60}m`);
@@ -219,6 +225,6 @@ window.renderReport = (p) => {
 
     <div class="sign"><div>${B('检测人员签名', 'Technician')}</div><div>${B('客户签名', 'Customer')}</div>
       <div class="qr">${qrSvg(qrText(p))}<small>${B('扫码核对', 'Scan to verify')}</small></div></div>
-    <div class="foot"><span>smartCheck v${esc(p.version)} · ${L('报告生成', 'Printed')} ${dt(p.printedAt)}${p.scan.mock ? ' · ' + B('演示数据', 'DEMO') : ''}</span>
+    <div class="foot"><span>smartCheck v${esc(p.version)} · ${L('报告生成', 'Printed')} ${dt(p.printedAt)}${p.scan.mock ? ' · ' + B('演示数据', 'DEMO') : ''}${p.scan.staleDisks ? ' · ' + L(`硬盘数据时间 ${dt(p.scan.scannedAt)}`, `Drive data from ${dt(p.scan.scannedAt)}`) : ''}</span>
       <span>© 2026 PLANET COMPUTER TECHNOLOGY CENTRE</span></div>`;
 };

@@ -55,6 +55,21 @@ function quickTest({ passes = 1, onEvent, maxBytes }) {
   return { stop: () => { Atomics.store(stop, 0, 1); } };
 }
 
+// J5: final status of a quick test from its 'done' event. Testing (almost) nothing is not "no errors".
+//   { status: 'done' | 'canceled' | 'error', error, partlyLocked }
+const MIN_TESTED = 256 * 1024 * 1024;
+function outcome(ev, lockedBefore) {
+  const tested = Number(ev.testedBytes) || 0;
+  const locked = ev.lockedBytes ?? lockedBefore;
+  if (ev.stopped) return { status: 'canceled', error: ev.error, partlyLocked: false };
+  if (ev.error === 'nomem' || tested < MIN_TESTED) return { status: 'error', error: 'nomem', partlyLocked: false };
+  if (ev.error) return { status: 'error', error: ev.error, partlyLocked: false };
+  // The native test locks the memory it tests in RAM; when Windows would not lock most of it, part of the test may
+  // have run on the page file instead of the RAM sticks.
+  const partlyLocked = locked != null && locked < tested * 0.9;
+  return { status: 'done', error: undefined, partlyLocked };
+}
+
 // Full test: boot into Windows Memory Diagnostic once at the next restart.
 async function scheduleFull() {
   const r = await run('bcdedit.exe', ['/bootsequence', '{memdiag}']);
@@ -70,4 +85,4 @@ async function lastFullResult() {
   try { const j = JSON.parse(r.out.trim()); return { ok: j.id === 1101 || j.id === 1201, id: j.id, time: j.time, msg: String(j.msg || '').slice(0, 400) }; } catch { return null; }
 }
 
-module.exports = { quickTest, scheduleFull, lastFullResult };
+module.exports = { quickTest, scheduleFull, lastFullResult, outcome, MIN_TESTED };
