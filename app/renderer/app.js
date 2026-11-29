@@ -116,7 +116,7 @@ let running = null; // { kind, key }
 let monitorState = null;  // baseline per disk from the background monitor
 let historyData = {};     // diskKey -> [{ t, h, c, p, w, e }] from history.json
 
-function diskKey(d) { return d.serial || `${d.model}#${d.index}`; }
+function diskKey(d) { return d.serial || `${d.model}#${d.sizeBytes || 0}`; }   // M7: same key as monitor / history
 function isSsd(d) { return d.bus === 'nvme' || d.rpm === 1; }
 function dur(sec) {
   if (sec == null || !isFinite(sec)) return '-';
@@ -1002,8 +1002,29 @@ $('#setBtn').addEventListener('click', async () => {
   waHint();
   await showLicense();
   showSmartAcc();
+  showMonitorTask();
   $('#settings').showModal();
 });
+
+// M4: who the background monitor starts for, and a warning when the signed-in account cannot run it.
+async function showMonitorTask() {
+  const el = $('#monTaskInfo');
+  el.textContent = '';
+  el.classList.remove('warn-text');
+  if (!$('#setForm').elements.monitorOn.checked || !window.smartdisk.monitorTaskInfo) return;
+  try {
+    const t = await window.smartdisk.monitorTaskInfo();
+    const lines = [];
+    if (t.task) lines.push(L(`背景监控会在 ${t.task} 用户登录时启动。`, `The background monitor starts when ${t.task} signs in.`));
+    if (t.task && t.user && t.task.toLowerCase().split('\\').pop() !== t.user.toLowerCase().split('\\').pop())
+      lines.push(L(`现在登录的是 ${t.user}，这个账号登录时不会启动。要改成这个账号，把「背景监控」关掉再打开。`, `${t.user} is signed in now; it will not start for this account. To switch, turn the background monitor off and on again.`));
+    if (t.admin === false) {
+      lines.push(L('这个账号是标准用户，背景监控不能运行。请把客户账号改成管理员，或者用管理员账号登录。', 'This account is a standard user; the background monitor cannot run. Make the customer account an administrator, or sign in with an administrator account.'));
+      el.classList.add('warn-text');
+    }
+    el.textContent = lines.join(' ');
+  } catch {}
+}
 
 // ---- smartAcc link state ----
 async function showSmartAcc() {

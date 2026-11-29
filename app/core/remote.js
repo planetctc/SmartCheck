@@ -2,23 +2,22 @@
 // Cloudflare service, which notifies the shop and shows every PC on a password-protected page.
 // Without a key nothing is sent; the customer still gets the alert window on their own PC.
 // Pure Node (no Electron) so it can be tested; main.js passes in the file paths.
-const crypto = require('crypto'), fs = require('fs'), path = require('path');
+const crypto = require('crypto');
+const { readJson, writeJsonSafe } = require('./jsonfile');
+const { failBits } = require('./nvmebits');
 
 const HEARTBEAT_MS = 6 * 3600 * 1000;   // send at least every 6 hours so the shop sees the PC is alive
 const TIMEOUT_MS = 20000;
 
+// M6: read with a backup, so a broken device.json does not make the PC show up twice in the back office.
 function loadDevice(file) {
-  try {
-    const d = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (d.id && d.secret) return d;
-  } catch {}
+  const old = readJson(file, null);
+  if (old && old.id && old.secret) return old;
   const d = { id: crypto.randomUUID(), secret: crypto.randomBytes(24).toString('base64url'), lastSent: 0, lastHash: '' };
   saveDevice(file, d);
   return d;
 }
-function saveDevice(file, d) {
-  try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(d, null, 2)); } catch {}
-}
+function saveDevice(file, d) { writeJsonSafe(file, d, 2); }
 
 function rawOf(d, id) { return d.ata?.attributes?.find(a => a.id === id)?.raw ?? null; }
 
@@ -28,8 +27,8 @@ function diskInfo(d) {
   return {
     model: d.model, serial: d.serial || '', bus: d.bus, sizeBytes: d.sizeBytes || 0, letters: d.letters || [],
     health: s.health ?? null, status: s.status || 'unknown', temp: s.temperatureC ?? null,
-    hours: s.powerOnHours ?? null, grade: s.grade?.grade || null, smartOk: !!d.smartOk,
-    damage: d.nvme ? { media: d.nvme.mediaErrors || 0, critical: d.nvme.criticalWarning || 0 }
+    hours: s.powerOnHours ?? null, grade: s.grade?.grade || null, smartOk: !!d.smartOk, ...(d.standby ? { standby: true } : {}),
+    damage: d.nvme ? { media: d.nvme.mediaErrors || 0, critical: failBits(d.nvme.criticalWarning) }
       : { realloc: rawOf(d, 5), pending: rawOf(d, 197), uncorrectable: rawOf(d, 198) },
   };
 }
@@ -39,14 +38,15 @@ function buildReport({ scan, alerts, device, key, customer, version }) {
     v: 1, key, device: { id: device.id, secret: device.secret }, customer: String(customer || '').slice(0, 120), version,
     pc: { name: scan.computer?.name || '', os: scan.computer?.os || '' },
     disks: (scan.disks || []).map(diskInfo),
-    alerts: (alerts || []).map(a => ({ model: a.model, serial: a.key, letters: a.letters || [], kind: a.kind || '', text: a.text || [] })),
+    alerts: (alerts || []).map(a => ({ id: a.id || '', model: a.model, serial: a.key, letters: a.letters || [], kind: a.kind || '', text: a.text || [] })),
     at: new Date().toISOString(),
   };
 }
 
 // What counts as "changed" for sending early: health, status and damage, not temperature.
 function stateHash(rep) {
-  return crypto.createHash('sha1').update(JSON.stringify(rep.disks.map(d => [d.serial, d.health, d.status, d.damage]))).digest('hex');
+  // M3: a drive that was asleep (not read) does not count as a change.
+  return crypto.createHash('sha1').update(JSON.stringify(rep.disks.filter(d => !(d.standby && d.health == null)).map(d => [d.serial, d.health, d.status, d.damage]))).digest('hex');
 }
 
 function due(device, rep, now = Date.now()) {

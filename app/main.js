@@ -26,6 +26,7 @@ const memtest = require('./core/memtest');
 const battery = require('./core/battery');
 const sensors = require('./core/sensors');
 const disksafe = require('./core/disksafe');
+const { readJson, writeJsonSafe } = require('./core/jsonfile');
 
 let win = null;
 let lastScan = null;
@@ -71,7 +72,8 @@ function cleanLeftovers(disks) {
   }
 }
 
-function scanDisksOnly() {
+// opts.noWake (M3): drives that are asleep are not woken up to read SMART (they come back as { standby: true }).
+function scanDisksOnly(opts = {}) {
   return new Promise((resolve) => {
     const exe = helperPath();
     const useMock = process.env.SMARTDISK_MOCK === '1' || process.platform !== 'win32' || !fs.existsSync(exe);
@@ -91,7 +93,7 @@ function scanDisksOnly() {
     }
     // J3: one line per disk; a disk that hangs is reported by the helper as { hung: true } after 10 s. If the helper
     // itself is stuck, keep the disks already read instead of showing "no drives".
-    const child = spawn(exe, ['--lines'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const child = spawn(exe, ['--lines', ...(opts.noWake ? ['--nowake'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const parser = disksafe.lineCollector();
     let done = false;
     const end = (why) => {
@@ -114,7 +116,7 @@ function scanDisksOnly() {
 let task = null;
 const testResults = {};   // serial -> { bench, scan }
 
-function diskKey(d) { return d.serial || `${d.model}#${d.index}`; }
+function diskKey(d) { return d.serial || `${d.model}#${d.sizeBytes || 0}`; }   // M7: model + size, not the port number
 
 // wanted = the disk as the technician sees it on screen: { index, serial, model, sizeBytes }.
 // D1: erase / scan / capacity first read the disk list again and only go ahead when the disk at that number is still
@@ -278,9 +280,10 @@ const oldSettingsFile = () => path.join(app.getPath('userData'), 'settings.json'
 const OLD_EMAIL = 'planetctc@gmail.com';
 function loadSettings() {
   try {
-    let text;
-    try { text = fs.readFileSync(settingsFile(), 'utf8'); } catch { text = fs.readFileSync(oldSettingsFile(), 'utf8'); }
-    const s = { ...DEFAULT_SETTINGS, ...JSON.parse(text) };
+    // M6: a broken settings.json falls back to settings.json.bak (logged), not silently to the defaults.
+    let saved = readJson(settingsFile(), null);
+    if (!saved) saved = JSON.parse(fs.readFileSync(oldSettingsFile(), 'utf8'));
+    const s = { ...DEFAULT_SETTINGS, ...saved };
     // Saved by 0.3.0 with the old shop email: switch to the new one.
     I18N.setLang(s.lang);
     if (s.shopContact.includes(OLD_EMAIL)) s.shopContact = s.shopContact.replace(OLD_EMAIL, 'planet@planetctc.com.my');
@@ -290,8 +293,7 @@ function loadSettings() {
 function saveSettings(s) {
   const clean = {};
   for (const k of Object.keys(DEFAULT_SETTINGS)) clean[k] = String(s[k] ?? '').slice(0, k === 'smartaccPw' ? 2000 : 200);
-  fs.mkdirSync(path.dirname(settingsFile()), { recursive: true });
-  fs.writeFileSync(settingsFile(), JSON.stringify(clean, null, 2));
+  writeJsonSafe(settingsFile(), clean, 2);
   I18N.setLang(clean.lang);
   return clean;
 }
@@ -424,20 +426,38 @@ const monitorFile = () => path.join(process.env.ProgramData || app.getPath('user
 const licenseFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'license.key');
 const deviceFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'device.json');
 const historyFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'history.json');
-function loadMonitor() { try { return JSON.parse(fs.readFileSync(monitorFile(), 'utf8')); } catch { return { enabled: true, disks: {} }; } }
-function saveMonitor(m) {
-  try { fs.mkdirSync(path.dirname(monitorFile()), { recursive: true }); fs.writeFileSync(monitorFile(), JSON.stringify(m, null, 2)); } catch {}
-}
+// M6: written safely and read with a backup, so a power cut cannot turn monitoring back on or wipe the baselines.
+function loadMonitor() { const m = readJson(monitorFile(), null); return m && typeof m === 'object' ? m : { enabled: true, disks: {} }; }
+function saveMonitor(m) { writeJsonSafe(monitorFile(), m, 2); }
 
 // Record a baseline for disks seen for the first time (also from normal scans, so the shop's own check sets it).
 function updateMonitor(scan, notify) {
   if (!scan || scan.mock) return;
   history.record(historyFile(), scan);
   const m = loadMonitor();
-  const { state, alerts } = monitor.check({ disks: m.disks || {} }, scan, Date.now(), limits.limitsOf(loadSettings()));
-  saveMonitor({ ...m, disks: state.disks });
-  if (notify && alerts.length) showAlerts(alerts, scan);
-  remoteSend(scan, alerts);
+  const { state, alerts } = monitor.check({ disks: m.disks || {}, outbox: m.outbox }, scan, Date.now(), limits.limitsOf(loadSettings()));
+  saveMonitor({ ...m, disks: state.disks, outbox: state.outbox });
+  const shown = alerts.filter(a => !a.repeat);
+  if (notify && shown.length) showAlerts(shown, scan);
+  sendAlerts(scan, alerts);
+}
+
+// M2: alerts wait in monitor.json (outbox) until the shop's service has answered ok. Without a licence there is no
+// shop to send to, so they are dropped straight away (the customer already saw them on screen).
+// M3: a drive that was left asleep is sent with its last full reading (from this monitor session) when there is one.
+const lastAwake = {};
+function withLastReadings(scan) {
+  if (!scan?.disks) return scan;
+  for (const d of scan.disks) if (d.smartOk && !d.standby) lastAwake[diskKey(d)] = d;
+  if (!scan.disks.some(d => d.standby)) return scan;
+  return { ...scan, disks: scan.disks.map(d => d.standby && lastAwake[diskKey(d)] ? { ...lastAwake[diskKey(d)], standby: true, letters: d.letters } : d) };
+}
+
+async function sendAlerts(scan, alerts) {
+  const r = await remoteSend(withLastReadings(scan), alerts);
+  const ids = alerts.map(a => a.id).filter(Boolean);
+  if (ids.length && (r.ok || r.skipped)) saveMonitor(monitor.delivered(loadMonitor(), ids));
+  return r;
 }
 
 // ---- PLANET remote alerts (licensed PCs only) ----
@@ -451,28 +471,77 @@ async function remoteSend(scan, alerts, force) {
     const r = await remote.send({ url: remoteUrl(), key, customer: loadSettings().remoteCustomer, version: app.getVersion(), deviceFile: deviceFile(), scan, alerts, force });
     if (!r.skipped) remoteLast = { ...r, at: new Date().toISOString() };
     return r;
-  } catch (e) { return { ok: false, error: e.message }; }
+  } catch (e) { return { ok: false, error: e.message }; }   // not delivered: the alerts stay in the outbox
 }
 
 function xmlEsc(v) { return String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
-// The signed-in Windows user. The task runs for this user with highest privileges, so the elevated
-// (requireAdministrator) exe starts at logon without a UAC prompt. A "Users" group task cannot elevate.
+// The user smartCheck runs as (fallback when the signed-in account cannot be read). The task runs for the signed-in
+// user with highest privileges, so the elevated (requireAdministrator) exe starts at logon without a UAC prompt.
+// A "Users" group task cannot elevate.
 function taskUser() {
   const u = process.env.USERNAME || os.userInfo().username;
   return process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${u}` : u;
 }
 
+// M4: the user the existing logon task starts for ('' = no task, null = could not tell).
+const PS_UTF8 = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ';
+function runPs(script, timeout = 20000) {
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_UTF8 + script], { windowsHide: true, encoding: 'utf8', timeout },
+      (err, out) => resolve(err ? null : String(out).trim()));
+  });
+}
+async function queryTaskUser() {
+  if (process.platform !== 'win32') return null;
+  const out = await runPs(`$t=Get-ScheduledTask -TaskName '${MONITOR_TASK}' -ErrorAction SilentlyContinue; ` +
+    "if (-not $t) { 'none:' } else { $u=$t.Principal.UserId; " +
+    "if ($u -match '^S-1-') { try { $u=(New-Object System.Security.Principal.SecurityIdentifier($u)).Translate([System.Security.Principal.NTAccount]).Value } catch {} }; 'user:' + $u }");
+  if (!out) return null;
+  if (out.startsWith('none:')) return '';
+  return out.startsWith('user:') ? out.slice(5) || null : null;
+}
+
+// M4: who is signed in to Windows (not the admin account typed into the UAC prompt) and whether that account is an
+// administrator. admin: null = could not tell (no warning then).
+function signedInUser() {
+  if (process.platform !== 'win32') return Promise.resolve({ user: '', admin: null });
+  const ps = PS_UTF8 + "$u=(Get-CimInstance Win32_ComputerSystem).UserName; $a=$null; " +
+    "try { $m=@(Get-LocalGroupMember -SID S-1-5-32-544 -ErrorAction Stop | ForEach-Object { $_.Name }); $a=($m -contains $u) } catch {}; " +
+    "[pscustomobject]@{user=$u; admin=$a} | ConvertTo-Json -Compress";
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, encoding: 'utf8', timeout: 20000 }, (err, out) => {
+      try { const j = JSON.parse(String(out).trim()); resolve({ user: j.user || '', admin: typeof j.admin === 'boolean' ? j.admin : null }); }
+      catch { resolve({ user: '', admin: null }); }
+    });
+  });
+}
+
+function sameUser(a, b) {
+  const x = String(a || '').toLowerCase(), y = String(b || '').toLowerCase();
+  if (x === y) return true;
+  if (/^s-1-/.test(x) || /^s-1-/.test(y)) return false;
+  return x.split('\\').pop() === y.split('\\').pop();   // "PC\nick" and "nick"
+}
+
 // Create or remove the logon task. Only for the installed app on Windows; the app itself runs elevated.
-function setMonitorTask(enabled) {
-  if (!app.isPackaged || process.platform !== 'win32') return Promise.resolve(false);
+// opts.keepUser (M4, at start-up): when the task already starts for another user, leave it alone. The technician
+// may have opened smartCheck with an admin account in the UAC prompt; the task must stay with the customer.
+async function setMonitorTask(enabled, opts = {}) {
+  if (!app.isPackaged || process.platform !== 'win32') return false;
+  // M4: the account signed in to Windows, not the one typed into the UAC prompt to open smartCheck.
+  const user = enabled ? (await signedInUser()).user || taskUser() : '';
+  if (enabled && opts.keepUser) {
+    const cur = await queryTaskUser();
+    if (cur === null || (cur && !sameUser(cur, user))) return false;
+  }
   return new Promise((resolve) => {
     if (!enabled) return execFile('schtasks.exe', ['/Delete', '/TN', MONITOR_TASK, '/F'], { windowsHide: true }, () => resolve(true));
     const xml = `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Author>PLANET COMPUTER TECHNOLOGY CENTRE</Author><Description>smartCheck 硬盘健康监控</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>${xmlEsc(taskUser())}</UserId><Delay>PT1M</Delay></LogonTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>${xmlEsc(taskUser())}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>${xmlEsc(user)}</UserId><Delay>PT1M</Delay></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>${xmlEsc(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -547,23 +616,36 @@ function alertAction(action) {
   if (action !== 'whatsapp' && alertWin && !alertWin.isDestroyed()) alertWin.close();
 }
 
+// M5: one check at a time (the tray "Check now" can be clicked while the timer check runs).
+let checking = false;
+const WAKE_READ_MS = 24 * 3600 * 1000;   // M3: sleeping drives are still read (woken up) once a day
 async function monitorCheck(manual) {
+  if (checking) return;
+  checking = true;
+  try { await monitorCheckOnce(manual); } finally { checking = false; }
+}
+
+async function monitorCheckOnce(manual) {
   if (loadMonitor().enabled === false) return;   // turned off in Settings
-  const scan = await scanDisksOnly();
-  if (!scan.disks?.length) return;
+  // M3: do not spin up sleeping hard drives every 15 minutes; a full read once a day, and when asked from the tray.
+  const wake = manual || Date.now() - (loadMonitor().lastWakeRead || 0) >= WAKE_READ_MS;
+  const scan = await scanDisksOnly({ noWake: !wake });
+  // M1: no drives at all is a problem to report, unless the helper itself failed (or was not elevated).
+  if (!scan.disks?.length && (scan.error || scan.elevated === false || !Array.isArray(scan.disks))) return;
   history.record(historyFile(), scan);
   const m = loadMonitor();
+  if (wake) m.lastWakeRead = Date.now();
   const st = loadSettings(), lim = limits.limitsOf(st);
-  const { state, alerts } = monitor.check({ disks: m.disks || {} }, scan, Date.now(), lim);
+  const { state, alerts } = monitor.check({ disks: m.disks || {}, outbox: m.outbox }, scan, Date.now(), lim);
   // CPU / GPU / board temperatures too (the shop sets the limits in Settings → 警告门槛).
   let sensState = m.sensors || {}, sensAlerts = [], sens = [];
   if (limits.featureOn(st, 'sensors') && !burn) {   // not during a burn-in: the test makes the PC hot on purpose
     try { sens = ((await sensors.read(sensorsPath())) || []).map(x => ({ ...x, level: sensorLevel(x, lim) })); } catch {}
     ({ state: sensState, alerts: sensAlerts } = monitor.checkSensors(sensState, sens, Date.now(), lim));
   }
-  saveMonitor({ ...m, disks: state.disks, sensors: sensState });
-  remoteSend(scan, alerts);
-  const all = [...alerts, ...sensAlerts];
+  saveMonitor({ ...m, disks: state.disks, outbox: state.outbox, sensors: sensState });
+  await sendAlerts(scan, alerts);
+  const all = [...alerts.filter(a => !a.repeat), ...sensAlerts];   // M2: resent alerts were already shown
   if (all.length) showAlerts(all, scan);
   else if (manual) {
     const temps = ['cpu', 'gpu'].map(g => sens.filter(x => x.group === g && x.kind === 'temp').sort((a, b) => b.value - a.value)[0]).filter(Boolean).map(x => `${x.name}：${x.value} °C`);
@@ -593,7 +675,7 @@ function refreshTrayMenu() {
       if (r.response !== 0) return;
       const scan = await scanDisksOnly();
       const m = loadMonitor();
-      saveMonitor({ ...m, disks: monitor.rebase(null, scan).disks });
+      saveMonitor({ ...m, disks: monitor.rebase(m, scan).disks });
     } },
     { label: L('退出监控', 'Quit monitor'), click: async () => {
       const r = await dialog.showMessageBox({ type: 'question', buttons: [L('只是这次', 'Just this time'), L('以后都不要监控', 'Turn monitoring off'), L('取消', 'Cancel')], cancelId: 2, title: 'smartCheck',
@@ -606,8 +688,16 @@ function refreshTrayMenu() {
   tray.setContextMenu(menu);
 }
 
+// M5: the timers are kept so turning the monitor off and on again does not start a second set.
+let monitorTimers = [];
+function stopMonitorTimers() {
+  for (const t of monitorTimers) { clearTimeout(t); clearInterval(t); }
+  monitorTimers = [];
+}
+
 function startMonitor(fromApp) {
   if (tray) return;
+  stopMonitorTimers();
   const img = nativeImage.createFromPath(path.join(__dirname, 'icon.png')).resize({ width: 16, height: 16 });
   tray = new Tray(img);
   tray.setToolTip(L('smartCheck 硬盘监控', 'smartCheck drive monitor'));
@@ -621,18 +711,21 @@ function startMonitor(fromApp) {
         content: L('smartCheck 会在右下角继续监控硬盘，有问题会提醒。右键图标可以退出。', 'smartCheck keeps watching the drives from here and will warn you of problems. Right-click the icon to quit.') });
     } catch {}
   }
-  setTimeout(() => monitorCheck(false), 2 * 60 * 1000);
-  setInterval(() => monitorCheck(false), CHECK_EVERY_MS);
+  monitorTimers.push(setTimeout(() => monitorCheck(false), 2 * 60 * 1000), setInterval(() => monitorCheck(false), CHECK_EVERY_MS));
   // Installed copies on customer PCs update themselves quietly; the new version installs when Windows restarts.
   // Settings → 自动更新 off: no quiet downloads; the shop can still click 检查更新.
   const autoUpd = () => { if (limits.featureOn(loadSettings(), 'autoupdate')) checkUpdateSilent(); };
-  setTimeout(autoUpd, 10 * 60 * 1000);
-  setInterval(autoUpd, 24 * 3600 * 1000);
+  monitorTimers.push(setTimeout(autoUpd, 10 * 60 * 1000), setInterval(autoUpd, 24 * 3600 * 1000));
 }
 
 ipcMain.handle('disks:scan', async () => { const r = await scanDisks(); updateMonitor(r, false); return r; });
 ipcMain.handle('alert:get', () => alertPayload());
 ipcMain.handle('monitor:get', () => loadMonitor());
+// M4: Settings shows who the background monitor starts for, and warns when the signed-in account cannot run it.
+ipcMain.handle('monitor:taskInfo', async () => {
+  const [task, who] = await Promise.all([queryTaskUser(), signedInUser()]);
+  return { task, user: who.user, admin: who.admin };
+});
 ipcMain.handle('history:get', () => history.load(historyFile()));
 ipcMain.handle('license:get', () => ({ ...license.status(licenseFile()), remoteUrl: remoteUrl(), builtInUrl: !!REMOTE_URL, last: remoteLast }));
 ipcMain.handle('license:set', (_e, key) => {
@@ -651,7 +744,7 @@ ipcMain.handle('settings:save', (_e, v) => {
   if ('monitorOn' in v) {
     const on = v.monitorOn === '1';
     if (on !== (loadMonitor().enabled !== false)) { saveMonitor({ ...loadMonitor(), enabled: on }); setMonitorTask(on); }
-    if (!on && tray) { tray.destroy(); tray = null; }
+    if (!on) { stopMonitorTimers(); if (tray) { tray.destroy(); tray = null; } }
     delete v.monitorOn;
   }
   const r = saveSettings({ ...loadSettings(), ...v }); refreshTrayMenu(); return { ...r, smartaccPw: r.smartaccPw ? '1' : '' };
@@ -724,14 +817,15 @@ ipcMain.handle('task:cancel', () => { if (task) task.cancel(); return true; });
 // power the next start finds a "running" test and reports it as interrupted.
 const burnFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'burnin.json');
 let burn = null;
-function burnSave(run) { try { fs.mkdirSync(path.dirname(burnFile()), { recursive: true }); fs.writeFileSync(burnFile(), JSON.stringify(run)); } catch {} }
+function burnSave(run) { writeJsonSafe(burnFile(), run); }
 function burnSend(ev) { if (win && !win.isDestroyed()) win.webContents.send('burn:event', ev); }
 function burnPublic(run) { return run && { ...run, samples: burnin.thin(run.samples || []) }; }
 
 // A test that was still "running" when smartCheck last stopped: the PC froze, restarted or lost power.
 function burnRecover() {
   try {
-    const run = JSON.parse(fs.readFileSync(burnFile(), 'utf8'));
+    const run = readJson(burnFile(), null);
+    if (!run) return;
     if (run.status === 'running') {
       run.status = 'interrupted'; run.finishedAt = run.samples?.[run.samples.length - 1]?.t ? new Date(run.samples[run.samples.length - 1].t).toISOString() : run.startedAt;
       run.result = burnin.evaluate(run, limits.limitsOf(loadSettings()));
@@ -944,7 +1038,7 @@ app.whenReady().then(() => {
   }
   createWindow();
   // Make sure the logon task exists (the shop's first run sets it up), unless monitoring was turned off.
-  if (loadMonitor().enabled !== false) setMonitorTask(true);
+  if (loadMonitor().enabled !== false) setMonitorTask(true, { keepUser: true });
   // Look for a new version shortly after start (installed version only).
   setTimeout(() => { if (limits.featureOn(loadSettings(), 'autoupdate')) checkUpdate(win, false); }, 15000);
 });

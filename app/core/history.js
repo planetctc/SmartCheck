@@ -4,11 +4,12 @@
 //   e = damage count (reallocated + pending + uncorrectable, or NVMe media errors).
 const fs = require('fs');
 const path = require('path');
+const { readJson, writeJsonSafe } = require('./jsonfile');
 
 const MIN_GAP_MS = 3 * 3600 * 1000;   // at most one point per 3 hours per disk
 const MAX_POINTS = 1500;              // about 6 months at 8 points a day
 
-function diskKey(d) { return d.serial || `${d.model}#${d.index}`; }
+function diskKey(d) { return d.serial || `${d.model}#${d.sizeBytes || 0}`; }   // M7: model + size, not the port number
 function rawOf(d, id) { return d.ata?.attributes?.find(a => a.id === id)?.raw ?? 0; }
 
 function point(d, at) {
@@ -23,7 +24,7 @@ function point(d, at) {
   };
 }
 
-function load(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch { return {}; } }
+function load(file) { const h = readJson(file, {}); return h && typeof h === 'object' ? h : {}; }   // M6
 
 // Add the scan's readings; returns the updated history. A point is always added when health or damage changed.
 function record(file, scan, now = Date.now()) {
@@ -43,7 +44,7 @@ function record(file, scan, now = Date.now()) {
     changed = true;
   }
   if (changed) {
-    try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(hist)); } catch {}
+    writeJsonSafe(file, hist);
   }
   return hist;
 }

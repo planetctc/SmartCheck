@@ -101,7 +101,11 @@ struct Disk {
     // D2: holds part of the Windows / boot / page-file / smartCheck volume (never erase or fill it).
     std::vector<std::string> protectReasons;
     bool bootPart = false;
+    bool standby = false;                       // M3 (--nowake): the drive was asleep and was not woken up to read it
 };
+
+// M3: --nowake (background monitor): a SATA / USB-SATA drive in standby is left asleep and printed as "standby".
+static bool g_noWake = false;
 
 // ---------- helpers ----------
 static std::string readStr(const BYTE* base, DWORD off, DWORD max) {
@@ -203,7 +207,25 @@ static bool legacySmartCmd(HANDLE h, BYTE feature, BYTE out[512]) {
     return true;
 }
 
+// M3: CHECK POWER MODE (E5h), no data. The drive answers in the sector count register: 0x00 = standby (spun down),
+// 0x80 = idle, 0xFF = active. The count is sent as 0x5A, so a controller that hands the input back unchanged reads as
+// "not standby"; any failure also counts as awake (then the drive is read as before).
+static bool ataStandby(HANDLE h) {
+    ATA_PASS_THROUGH_EX a{};
+    a.Length = sizeof(a);
+    a.AtaFlags = ATA_FLAGS_DRDY_REQUIRED;
+    a.TimeOutValue = 5;
+    a.CurrentTaskFile[1] = 0x5A;
+    a.CurrentTaskFile[5] = 0xA0;
+    a.CurrentTaskFile[6] = 0xE5;
+    DWORD ret = 0;
+    if (!DeviceIoControl(h, IOCTL_ATA_PASS_THROUGH, &a, sizeof(a), &a, sizeof(a), &ret, nullptr)) return false;
+    if (a.CurrentTaskFile[6] & 0x01) return false;   // ERR
+    return a.CurrentTaskFile[1] == 0x00;
+}
+
 static bool readSata(HANDLE h, Disk& d) {
+    if (g_noWake && ataStandby(h)) { d.standby = true; return false; }
     ataIdentify(h, d);
     BYTE values[512]{}, thresh[512]{};
     bool ok = ataSmartCmd(h, 0xD0, values) && ataSmartCmd(h, 0xD1, thresh);
@@ -420,7 +442,46 @@ static std::string ataStr(const BYTE* id, int firstWord, int words) {
     return trim(s);
 }
 
+// M3: CHECK POWER MODE through a USB-SATA bridge (SAT ATA PASS-THROUGH(12), non-data, CK_COND so the bridge returns
+// the ATA registers in the sense data). Same rule as ataStandby: only a clear 0x00 counts as standby.
+static bool satStandby(HANDLE h) {
+    auto b = std::make_unique<SptBuf>();
+    ZeroMemory(b.get(), sizeof(SptBuf));
+    b->spt.Length = sizeof(SCSI_PASS_THROUGH);
+    b->spt.CdbLength = 12;
+    b->spt.SenseInfoLength = sizeof(b->sense);
+    b->spt.SenseInfoOffset = offsetof(SptBuf, sense);
+    b->spt.DataIn = SCSI_IOCTL_DATA_UNSPECIFIED;
+    b->spt.DataTransferLength = 0;
+    b->spt.DataBufferOffset = offsetof(SptBuf, data);
+    b->spt.TimeOutValue = 10;
+    const BYTE cdb[12] = { 0xA1, 3 << 1, 0x20, 0, 0x5A, 0, 0, 0, 0xA0, 0xE5, 0, 0 };   // protocol 3 = non-data, CK_COND
+    memcpy(b->spt.Cdb, cdb, 12);
+    DWORD ret = 0;
+    if (!DeviceIoControl(h, IOCTL_SCSI_PASS_THROUGH, b.get(), sizeof(SptBuf), b.get(), sizeof(SptBuf), &ret, nullptr)) return false;
+    const BYTE* s = b->sense;
+    if ((s[0] & 0x7F) == 0x72) {   // descriptor format: look for the ATA status return descriptor (code 09h)
+        int len = 8 + s[7];
+        if (len > (int)sizeof(b->sense)) len = sizeof(b->sense);
+        for (int i = 8; i + 14 <= len; i += 2 + s[i + 1]) {
+            if (s[i] == 0x09 && s[i + 1] >= 0x0C) {
+                if (s[i + 13] & 0x01) return false;   // ERR
+                return s[i + 5] == 0x00;              // sector count (7:0)
+            }
+            if (s[i + 1] == 0) break;
+        }
+        return false;
+    }
+    if ((s[0] & 0x7F) == 0x70) {   // fixed format: information field = error, status, device, count (7:0)
+        if (s[4] & 0x01) return false;
+        if (s[12] != 0x00 || s[13] != 0x1D) return false;   // ASC/ASCQ "ATA pass through information available"
+        return s[6] == 0x00;
+    }
+    return false;
+}
+
 static bool readUsbSata(HANDLE h, Disk& d) {
+    if (g_noWake && satStandby(h)) { d.standby = true; return true; }
     BYTE id[512]{};
     if (!satIn(h, 0, 0, 0, 0, 0xEC, id)) return false;
     const WORD* w = (const WORD*)id;
@@ -529,6 +590,7 @@ static void readUsb(HANDLE h, Disk& d) {
     if (readUsbNvme(h, vid, d)) return;
     // Last resort: some bridges accept the plain ATA pass-through IOCTL.
     if (readSata(h, d)) { d.bridge = "ata"; return; }
+    if (d.standby) return;
     d.error = vid == 0x152D ? "USB bridge: JMicron NVMe bridge, SMART not supported" : "USB bridge: SMART not supported";
 }
 
@@ -554,6 +616,7 @@ static void writeDisk(std::ostringstream& o, const Disk& d, const char* ind) {
         o << ",\"link\":{\"kind\":\"pcie\",\"cur\":" << d.pcieCur << ",\"curWidth\":" << d.pcieCurWidth
           << ",\"max\":" << d.pcieMax << ",\"maxWidth\":" << d.pcieMaxWidth << "}";
     o << ",\"smartOk\":" << (d.smartOk ? "true" : "false");
+    if (d.standby) o << ",\"standby\":true";
     if (!d.error.empty()) o << ",\"error\":\"" << jsonEscape(d.error) << "\"";
     if (!d.attrs.empty()) {
         o << ",\"ata\":{\"attributes\":[";
@@ -690,6 +753,7 @@ static int runLines() {
 }
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--nowake") g_noWake = true;   // M3
     if (argc > 1 && std::string(argv[1]) == "bench") return runBench(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "scan") return runScan(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "selftest") return runSelfTest(argc, argv);

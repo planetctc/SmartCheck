@@ -367,3 +367,4 @@ svg.burn-chart .lim { stroke: var(--bad); stroke-dasharray: 3 4; opacity: .5; }
 .live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #16a36a; margin: 0 6px 1px 4px; animation: livePulse 2s infinite; }
 @keyframes livePulse { 50% { opacity: .35; } }
 .sens-h button.mini { font-size: 11px; padding: 2px 8px; margin-left: 8px; border-radius: 6px; }
+#monTaskInfo { margin-top: 6px; } #monTaskInfo.warn-text { color: var(--warn); font-weight: 600; }
