@@ -3,10 +3,16 @@
 //   smartdisk-helper.exe capacity <letter>
 //       Fills the FREE space of the volume with test files (existing files are not touched), reads them back and
 //       checks every byte, then deletes them. Finds fake-capacity USB sticks / SSDs (like H2testw).
-//   smartdisk-helper.exe erase <diskIndex> ERASE-<diskIndex> [auto|zero|nvme]
-//       Destroys ALL data on \\.\PhysicalDriveN. Refuses the Windows system disk and the disk smartCheck runs from.
+//       Leaves max(256 MB, 0.5 % of the volume) free so Windows and other programs can still write (D4).
+//   smartdisk-helper.exe erase <diskIndex> <serial | model:<model>> <sizeBytes> [auto|zero|nvme] [allowboot]
+//       Destroys ALL data on \\.\PhysicalDriveN. First checks the disk is still the one the technician picked
+//       (same serial / model and size as the scan, code "changed"), and refuses protected disks (Windows, boot
+//       partition, page file, smartCheck; code "system", see protect.cpp). A disk with an EFI / active partition
+//       needs "allowboot" (code "bootpart"). Every volume on the disk is locked and dismounted first.
 //       nvme: IOCTL_STORAGE_REINITIALIZE_MEDIA (NVMe Format / sanitize, seconds). zero: overwrite every sector.
 //       auto: nvme for NVMe drives (falls back to zero), zero otherwise.
+//       Afterwards 256 random 4 KiB blocks are read back. "done" has "complete": false when any write failed or the
+//       read-back still finds data; the app then shows the erase as NOT complete (D3).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -20,6 +26,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include "protect.h"
 
 namespace {
 
@@ -60,7 +67,8 @@ int runCapacity(int argc, char** argv) {
 
     ULARGE_INTEGER freeBytes{}, totalBytes{};
     if (!GetDiskFreeSpaceExW(root, &freeBytes, &totalBytes, nullptr)) { emit("{\"type\":\"error\",\"message\":\"cannot read free space\"}"); return 1; }
-    const uint64_t reserve = 16ull << 20;
+    // D4: never fill the volume to the last byte (page file, Windows Update, smartCheck's own settings).
+    const uint64_t reserve = std::max<uint64_t>(256ull << 20, totalBytes.QuadPart / 200);
     uint64_t target = freeBytes.QuadPart > reserve ? (freeBytes.QuadPart - reserve) / CHUNK * CHUNK : 0;
     if (target < CHUNK) { emit("{\"type\":\"error\",\"code\":\"nospace\",\"message\":\"not enough free space\"}"); return 1; }
     emit("{\"type\":\"start\",\"total\":%llu,\"free\":%llu,\"target\":%llu}", totalBytes.QuadPart, freeBytes.QuadPart, target);
@@ -133,44 +141,71 @@ int runCapacity(int argc, char** argv) {
 // =====================================================================
 namespace {
 
-int diskNumberOfVolume(const wchar_t* vol) {   // vol like L"\\\\.\\C:"
-    HANDLE h = CreateFileW(vol, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    STORAGE_DEVICE_NUMBER sdn{}; DWORD ret = 0;
-    BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof(sdn), &ret, nullptr);
-    CloseHandle(h);
-    return ok ? (int)sdn.DeviceNumber : -1;
+// D3: errors that mean the drive is gone or refuses writes; there is no point writing on.
+bool fatalWriteError(DWORD e) {
+    return e == ERROR_NO_SUCH_DEVICE || e == ERROR_DEVICE_NOT_CONNECTED || e == ERROR_NOT_READY ||
+           e == ERROR_WRITE_PROTECT || e == ERROR_INVALID_HANDLE || e == ERROR_DEV_NOT_EXIST || e == ERROR_MEDIA_CHANGED;
 }
 
-int diskOfLetter(wchar_t letter) { wchar_t v[] = { L'\\', L'\\', L'.', L'\\', letter, L':', 0 }; return diskNumberOfVolume(v); }
+// Reads 256 random 4 KiB blocks. zeroOnly: every byte must be 0 (after writing zeros). Otherwise (after an NVMe
+// format) a block that is all 0 or all FF passes. Returns the number of blocks that failed (unreadable or still data).
+uint64_t verifyBlank(HANDLE h, uint64_t total, bool zeroOnly, uint64_t& readErrors) {
+    const DWORD BLK = 4096;
+    readErrors = 0;
+    if (total < BLK) return 0;
+    BYTE* b = (BYTE*)VirtualAlloc(nullptr, BLK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    uint64_t seed = GetTickCount64() ^ 0x9E3779B97F4A7C15ull, bad = 0;
+    const uint64_t blocks = total / BLK;
+    for (int i = 0; i < 256; ++i) {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        uint64_t at = (i == 0 ? 0 : i == 1 ? blocks - 1 : seed % blocks) * BLK;   // always check the first and last block
+        LARGE_INTEGER li; li.QuadPart = (LONGLONG)at; DWORD got = 0;
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !ReadFile(h, b, BLK, &got, nullptr) || got != BLK) { ++readErrors; ++bad; continue; }
+        bool zero = true, ff = true;
+        for (DWORD k = 0; k < BLK; ++k) { if (b[k] != 0) zero = false; if (b[k] != 0xFF) ff = false; }
+        if (!(zero || (!zeroOnly && ff))) ++bad;
+    }
+    VirtualFree(b, 0, MEM_RELEASE);
+    return bad;
+}
 
 } // namespace
 
 int runErase(int argc, char** argv) {
-    if (argc < 4) { emit("{\"type\":\"error\",\"message\":\"usage: erase <diskIndex> ERASE-<diskIndex> [auto|zero|nvme]\"}"); return 1; }
+    if (argc < 5) { emit("{\"type\":\"error\",\"message\":\"usage: erase <diskIndex> <serial|model:...> <sizeBytes> [auto|zero|nvme] [allowboot]\"}"); return 1; }
     int idx = atoi(argv[2]);
-    if (std::string(argv[3]) != "ERASE-" + std::to_string(idx)) { emit("{\"type\":\"error\",\"code\":\"confirm\",\"message\":\"confirmation token does not match\"}"); return 1; }
-    std::string method = argc > 4 ? argv[4] : "auto";
+    std::string method = argc > 5 ? argv[5] : "auto";
+    bool allowBoot = argc > 6 && std::string(argv[6]) == "allowboot";
+    if (method != "auto" && method != "zero" && method != "nvme") { emit("{\"type\":\"error\",\"message\":\"bad method\"}"); return 1; }
 
-    // Never the Windows disk, never the disk smartCheck itself runs from.
-    wchar_t sysDir[MAX_PATH]{}, exe[MAX_PATH]{};
-    GetSystemDirectoryW(sysDir, MAX_PATH);
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (diskOfLetter(sysDir[0]) == idx || diskOfLetter(exe[0]) == idx) { emit("{\"type\":\"error\",\"code\":\"system\",\"message\":\"this is the Windows / smartCheck disk\"}"); return 1; }
+    // D1: the disk numbers change when a USB drive is plugged in or removed. Erase only the disk the technician
+    // confirmed: same serial (or model) and size as in the list on screen.
+    std::string why;
+    if (!identityMatches(idx, argv[3], argv[4], why)) {
+        emit("{\"type\":\"error\",\"code\":\"changed\",\"message\":\"disk %d is not the selected disk any more (%s)\"}", idx, why.c_str());
+        return 1;
+    }
 
-    // Lock and dismount every volume on the disk; keep the handles open until the end.
+    // D2: never a disk holding (part of) the Windows, boot, page-file or smartCheck volume.
+    auto prot = diskProtection();
+    std::vector<std::string> reasons;
+    if (prot.count(idx)) reasons = prot[idx].reasons;
+    if (prot.count(-1) && !prot[-1].reasons.empty()) reasons.push_back("unknown");
+    if (!reasons.empty()) { emit("{\"type\":\"error\",\"code\":\"system\",\"reasons\":%s,\"message\":\"this disk is needed by Windows / smartCheck\"}", reasonsJson(reasons).c_str()); return 1; }
+    if (prot.count(idx) && prot[idx].bootPart && !allowBoot) { emit("{\"type\":\"error\",\"code\":\"bootpart\",\"message\":\"the disk has a boot partition; confirm with allowboot\"}"); return 1; }
+
+    // Lock and dismount every volume on the disk (also those without a drive letter: EFI, recovery, folder mounts),
+    // and keep the handles open until the end so Windows does not mount them again.
     std::vector<HANDLE> locks;
-    DWORD mask = GetLogicalDrives();
-    for (int i = 0; i < 26; ++i) {
-        if (!(mask & (1u << i))) continue;
-        wchar_t v[] = { L'\\', L'\\', L'.', L'\\', wchar_t(L'A' + i), L':', 0 };
-        if (diskNumberOfVolume(v) != idx) continue;
-        HANDLE h = CreateFileW(v, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    auto unlockAll = [&] { for (HANDLE l : locks) CloseHandle(l); locks.clear(); };
+    for (const auto& vol : volumesOnDisk(idx)) {
+        HANDLE h = CreateFileW(vol.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         DWORD ret = 0;
         if (h == INVALID_HANDLE_VALUE || !DeviceIoControl(h, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &ret, nullptr)) {
+            DWORD e = GetLastError();
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-            for (HANDLE l : locks) CloseHandle(l);
-            emit("{\"type\":\"error\",\"code\":\"inuse\",\"message\":\"drive %c: is in use; close its files and windows\"}", char('A' + i));
+            unlockAll();
+            emit("{\"type\":\"error\",\"code\":\"inuse\",\"message\":\"a volume on the disk is in use (%lu); close its files and windows\"}", e);
             return 1;
         }
         DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &ret, nullptr);
@@ -179,7 +214,7 @@ int runErase(int argc, char** argv) {
 
     wchar_t path[64]; swprintf_s(path, L"\\\\.\\PhysicalDrive%d", idx);
     HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { for (HANDLE l : locks) CloseHandle(l); emit("{\"type\":\"error\",\"message\":\"cannot open disk (%lu)\"}", GetLastError()); return 1; }
+    if (h == INVALID_HANDLE_VALUE) { unlockAll(); emit("{\"type\":\"error\",\"message\":\"cannot open disk (%lu)\"}", GetLastError()); return 1; }
     DWORD ret = 0;
     GET_LENGTH_INFORMATION len{};
     DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &len, sizeof(len), &ret, nullptr);
@@ -188,8 +223,10 @@ int runErase(int argc, char** argv) {
     bool nvme = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), dbuf, sizeof(dbuf), &ret, nullptr) &&
                 ((STORAGE_DEVICE_DESCRIPTOR*)dbuf)->BusType == BusTypeNvme;
     const uint64_t total = (uint64_t)len.Length.QuadPart / 4096 * 4096;
+    if (!total) { CloseHandle(h); unlockAll(); emit("{\"type\":\"error\",\"message\":\"cannot read disk size\"}"); return 1; }
     emit("{\"type\":\"start\",\"size\":%llu,\"nvme\":%s}", total, nvme ? "true" : "false");
     double t0 = now();
+    auto finishAll = [&] { DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &ret, nullptr); CloseHandle(h); unlockAll(); };
 
     if ((method == "auto" && nvme) || method == "nvme") {
         emit("{\"type\":\"phase\",\"name\":\"nvme\"}");
@@ -200,30 +237,54 @@ int runErase(int argc, char** argv) {
         rm.SanitizeOption.SanitizeMethod = StorageSanitizeMethodDefault;
         if (DeviceIoControl(h, IOCTL_STORAGE_REINITIALIZE_MEDIA, &rm, sizeof(rm), nullptr, 0, &ret, nullptr)) {
             DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &ret, nullptr);
-            CloseHandle(h); for (HANDLE l : locks) CloseHandle(l);
-            emit("{\"type\":\"done\",\"method\":\"nvme\",\"seconds\":%.0f}", now() - t0);
-            return 0;
+            emit("{\"type\":\"phase\",\"name\":\"verify\"}");
+            uint64_t rerr = 0, vbad = verifyBlank(h, total, false, rerr);
+            if (vbad == 0) {
+                finishAll();
+                emit("{\"type\":\"done\",\"method\":\"nvme\",\"seconds\":%.0f,\"errors\":0,\"verified\":256,\"verifyBad\":0,\"complete\":true}", now() - t0);
+                return 0;
+            }
+            // The drive says it formatted, but old data is still readable: overwrite instead (unless only nvme was asked).
+            if (method == "nvme") {
+                finishAll();
+                emit("{\"type\":\"done\",\"method\":\"nvme\",\"seconds\":%.0f,\"errors\":0,\"verified\":256,\"verifyBad\":%llu,\"verifyReadErrors\":%llu,\"complete\":false}", now() - t0, vbad, rerr);
+                return 0;
+            }
+            emit("{\"type\":\"info\",\"message\":\"NVMe format left data behind (%llu of 256 blocks), overwriting instead\"}", vbad);
+        } else {
+            DWORD e = GetLastError();
+            if (method == "nvme") { finishAll(); emit("{\"type\":\"error\",\"code\":\"nvme_unsupported\",\"message\":\"NVMe format not supported (%lu)\"}", e); return 1; }
+            emit("{\"type\":\"info\",\"message\":\"NVMe format not supported (%lu), overwriting instead\"}", e);
         }
-        DWORD e = GetLastError();
-        if (method == "nvme") { CloseHandle(h); for (HANDLE l : locks) CloseHandle(l); emit("{\"type\":\"error\",\"code\":\"nvme_unsupported\",\"message\":\"NVMe format not supported (%lu)\"}", e); return 1; }
-        emit("{\"type\":\"info\",\"message\":\"NVMe format not supported (%lu), overwriting instead\"}", e);
     }
 
     emit("{\"type\":\"phase\",\"name\":\"zero\"}");
     BYTE* zero = (BYTE*)VirtualAlloc(nullptr, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);   // zero-filled
-    uint64_t pos = 0, errors = 0; double last = t0;
+    uint64_t pos = 0, errors = 0, inARow = 0; double last = t0;
     while (pos < total) {
         DWORD n = (DWORD)std::min<uint64_t>(CHUNK, total - pos), got = 0;
         LARGE_INTEGER li; li.QuadPart = (LONGLONG)pos;
-        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !WriteFile(h, zero, n, &got, nullptr) || got != n) ++errors;
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !WriteFile(h, zero, n, &got, nullptr) || got != n) {
+            DWORD e = GetLastError();
+            ++errors; ++inARow;
+            // D3: the drive is gone / read-only, or nothing is being written: stop and say so instead of "done".
+            if (fatalWriteError(e) || inARow >= 16) {
+                VirtualFree(zero, 0, MEM_RELEASE);
+                finishAll();
+                emit("{\"type\":\"error\",\"code\":\"write\",\"winerr\":%lu,\"done\":%llu,\"pct\":%.2f,\"errors\":%llu,\"message\":\"writing to the disk failed (%lu)\"}", e, pos, 100.0 * pos / total, errors, e);
+                return 1;
+            }
+        } else inARow = 0;
         pos += n;
         double t = now();
         if (t - last >= 0.5 || pos >= total) { last = t; emit("{\"type\":\"progress\",\"pct\":%.2f,\"done\":%llu,\"mbps\":%.1f,\"elapsed\":%.0f,\"errors\":%llu}", 100.0 * pos / total, pos, pos / std::max(0.001, t - t0) / 1e6, t - t0, errors); }
     }
-    DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &ret, nullptr);
     VirtualFree(zero, 0, MEM_RELEASE);
-    CloseHandle(h);
-    for (HANDLE l : locks) CloseHandle(l);
-    emit("{\"type\":\"done\",\"method\":\"zero\",\"seconds\":%.0f,\"errors\":%llu}", now() - t0, errors);
+    DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &ret, nullptr);
+    emit("{\"type\":\"phase\",\"name\":\"verify\"}");
+    uint64_t rerr = 0, vbad = verifyBlank(h, total, true, rerr);
+    finishAll();
+    emit("{\"type\":\"done\",\"method\":\"zero\",\"seconds\":%.0f,\"errors\":%llu,\"verified\":256,\"verifyBad\":%llu,\"verifyReadErrors\":%llu,\"complete\":%s}",
+         now() - t0, errors, vbad, rerr, errors == 0 && vbad == 0 ? "true" : "false");
     return 0;
 }

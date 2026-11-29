@@ -35,7 +35,19 @@ function status(phase, extra = {}) {
   } catch {}
 }
 
+// D5: main.js tells us when an erase / capacity check / burn-in / memory test is running. A restart to install an
+// update would cut it off (half-erased disk, NVMe format interrupted), so the restart question waits until it is done.
+let busyCheck = () => false;
+function setBusyCheck(fn) { busyCheck = typeof fn === 'function' ? fn : () => false; }
+function waitIdle() {
+  return new Promise((resolve) => {
+    if (!busyCheck()) return resolve();
+    const t = setInterval(() => { if (!busyCheck()) { clearInterval(t); resolve(); } }, 15000);
+  });
+}
+
 async function askRestart(version) {
+  await waitIdle();
   const w = liveWin();
   const opts = {
     type: 'info', buttons: [L('现在重启', 'Restart now'), L('稍后', 'Later')], defaultId: 0, cancelId: 1, title: 'smartCheck',
@@ -43,7 +55,7 @@ async function askRestart(version) {
     detail: L('重启 smartCheck 就完成更新。\n选「稍后」的话，下次关闭 smartCheck 时会自动更新。', 'Restart smartCheck to finish the update.\nIf you choose Later, it updates the next time smartCheck closes.'),
   };
   const r = w ? await dialog.showMessageBox(w, opts) : await dialog.showMessageBox(opts);
-  if (r.response === 0) setImmediate(() => updater.quitAndInstall(false, true));
+  if (r.response === 0) { await waitIdle(); setImmediate(() => updater.quitAndInstall(false, true)); }
 }
 
 function getUpdater() {
@@ -119,4 +131,4 @@ async function checkUpdateSilent() {
   } catch { downloading = false; }
 }
 
-module.exports = { checkUpdate, checkUpdateSilent };
+module.exports = { checkUpdate, checkUpdateSilent, setBusyCheck };

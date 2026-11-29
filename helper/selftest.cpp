@@ -2,6 +2,8 @@
 //
 //   smartdisk-helper.exe selftest <diskIndex> short|long|abort   -> start (or stop) a test, prints one JSON line
 //   smartdisk-helper.exe selftest <diskIndex> status             -> progress and the latest result, one JSON line
+//   Both take an optional <serial | model:<model>> <sizeBytes>: the disk must still be the one picked in the app,
+//   otherwise {"ok":false,"error":"changed"} (D1).
 //
 // The test runs inside the drive, so the helper exits right away; the app polls "status".
 // SATA: SMART EXECUTE OFF-LINE IMMEDIATE (B0h/D4h), progress from SMART data byte 363, result from the self-test log (06h).
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include "protect.h"
 #include <vector>
 
 namespace {
@@ -211,6 +214,8 @@ int runSelfTest(int argc, char** argv) {
     int idx = atoi(argv[2]);
     std::string what = argv[3];
     if (what != "short" && what != "long" && what != "abort" && what != "status") { out(err("usage")); return 1; }
+    std::string why;
+    if (argc >= 6 && !identityMatches(idx, argv[4], argv[5], why)) { out(err(why == "open" ? "open_failed" : "changed")); return 1; }
     wchar_t path[64]; swprintf_s(path, L"\\\\.\\PhysicalDrive%d", idx);
     HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { out(err("open_failed", GetLastError())); return 1; }

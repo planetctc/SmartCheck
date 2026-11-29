@@ -162,7 +162,7 @@ function scanCard(d, t) {
   let foot;
   if (busy) foot = `<div class="tool-status"><span class="spin"></span>${L('正在扫描…', 'Scanning…')}</div><button class="cancel">${L('停止', 'Stop')}</button>`;
   else {
-    const last = sc?.status === 'done' ? L(`扫描完成，用时 ${dur(sc.seconds)}`, `Finished in ${dur(sc.seconds)}`) : sc?.status === 'canceled' ? L(`已停止（扫描了 ${(sc.pct || 0).toFixed(1)}%）`, `Stopped (${(sc.pct || 0).toFixed(1)}% scanned)`) : sc?.status === 'error' ? `<span class="st-bad">${L('扫描失败：', 'Scan failed: ')}${esc(sc.error || '')}</span>` : L(`预计 ${dur(est)}`, `About ${dur(est)}`);
+    const last = sc?.status === 'done' ? L(`扫描完成，用时 ${dur(sc.seconds)}`, `Finished in ${dur(sc.seconds)}`) : sc?.status === 'canceled' ? L(`已停止（扫描了 ${(sc.pct || 0).toFixed(1)}%）`, `Stopped (${(sc.pct || 0).toFixed(1)}% scanned)`) : sc?.status === 'error' ? `<span class="st-bad">${L('扫描失败：', 'Scan failed: ')}${esc(sc.code ? taskErrorText(sc.code, sc) : sc.error || '')}</span>` : L(`预计 ${dur(est)}`, `About ${dur(est)}`);
     foot = `<div class="muted small">${last}</div><button class="go" data-kind="scan" ${running ? 'disabled' : ''}>${sc ? L('重新扫描', 'Scan again') : L('开始扫描', 'Start scan')}</button>`;
   }
   return `<div class="tool"><h3>${L('坏道扫描', 'Surface scan')} <small class="muted">${L('只读', 'read-only')}</small></h3>${body}
@@ -185,38 +185,78 @@ function capacityCard(d, t) {
       const real = used + (c.firstBad >= 0 ? c.firstBad : c.okBytes || 0);
       body = `<div class="cap-res bad">✖ ${L('假容量 / 有问题', 'Fake capacity / faulty')}</div><div class="small">${L(`标示 ${gb(c.total)}，实际只有约 <b>${gb(real)}</b> 能正确存资料。超过的部分写进去会读不回来，不要拿来存东西。`, `Labelled ${gb(c.total)}, but only about <b>${gb(real)}</b> stores data correctly. Anything beyond that is lost. Do not use it for data.`)}</div>`;
     } else body = `<div class="cap-res ok">✔ ${L('容量是真的', 'Capacity is genuine')}</div><div class="small">${L(`测了 ${gb(c.tested)} 剩余空间，全部读回正确。写入 ${mbps(c.writeMbps)} MB/s，读取 ${mbps(c.readMbps)} MB/s。`, `Tested ${gb(c.tested)} of free space; everything read back correctly. Write ${mbps(c.writeMbps)} MB/s, read ${mbps(c.readMbps)} MB/s.`)}</div>`;
-  } else if (c?.status === 'error' || c?.error) body = `<div class="small st-bad">${L('检测失败：', 'Check failed: ')}${esc(c.code === 'nospace' ? L('没有剩余空间', 'no free space') : c.error || '')}</div>`;
+  } else if (c?.status === 'error' || c?.error) body = `<div class="small st-bad">${L('检测失败：', 'Check failed: ')}${esc(c.code === 'nospace' ? L('没有剩余空间', 'no free space') : taskErrorText(c.code || c.error, c))}</div>`;
   else body = `<div class="muted small">${L('把剩余空间写满测试资料再读回来检查，找出「假容量」的 U 盘和便宜 SSD。原有文件不会动到，测完自动删除。', 'Fills the free space with test data and reads it back, to catch fake-capacity USB sticks and cheap SSDs. Existing files are not touched; test files are deleted afterwards.')}</div>`;
   const foot = busy ? `<div class="tool-status"><span class="spin"></span>${L('检测中…', 'Checking…')}</div><button class="cancel">${L('停止', 'Stop')}</button>`
+    : d.protected ? `<div class="muted small">${L('系统盘不能做容量检测（会把 C 盘写满），请接到别的电脑上测。', 'The system disk cannot be checked (it would fill up the Windows drive). Connect it to another PC to check it.')}</div>`
     : !letter ? `<div class="muted small">${L('没有盘符，无法检测。', 'No drive letter; cannot check.')}</div>`
     : `<div class="muted small">${L(`${esc(letter)} 盘，时间看剩余空间大小`, `Drive ${esc(letter)}; time depends on free space`)}</div><button class="go" data-kind="capacity" ${running ? 'disabled' : ''}>${c ? L('重新检测', 'Check again') : L('开始检测', 'Start')}</button>`;
   return `<div class="tool"><h3>${L('容量真假检测', 'Fake-capacity check')}</h3>${body}<div class="tool-foot">${foot}</div></div>`;
 }
 
 // ---- secure erase ----
+const PROTECT_TEXT = () => ({
+  windows: L('Windows 装在这块盘上', 'Windows is on this disk'),
+  boot: L('这台电脑从这块盘开机（开机分区在这里）', 'this PC starts from this disk (its boot partition is here)'),
+  pagefile: L('Windows 的虚拟内存（页面文件）在这块盘上', 'the Windows page file is on this disk'),
+  app: L('smartCheck 装在这块盘上', 'smartCheck is installed on this disk'),
+  data: L('smartCheck 的设置和记录存在这块盘上', 'smartCheck\'s settings and records are on this disk'),
+  unknown: L('看不出 Windows 用的是哪块盘，为了安全全部不能擦', 'cannot tell which disks Windows uses, so none can be erased'),
+});
+function protectText(reasons) {
+  const t = PROTECT_TEXT();
+  const list = (reasons || []).map(r => t[r]).filter(Boolean);
+  return list.length ? list.join(L('；', '; ')) : L('这是 Windows 系统盘', 'this is the Windows disk');
+}
+
+// Error codes from startTask / the helper, in shop language.
+function taskErrorText(code, r = {}) {
+  switch (code) {
+    case 'changed': case 'nodisk': return L('硬盘列表变了（插拔过 U 盘或外接盒），请按「重新检测」后再操作。', 'The drive list has changed (a USB drive was plugged in or removed). Click Rescan, then try again.');
+    case 'system': return L(`不能擦除：${protectText(r.reasons)}。`, `Cannot erase: ${protectText(r.reasons)}.`);
+    case 'bootpart': return L('这块盘有开机分区，需要再确认一次才能擦除。', 'This drive has a boot partition; it needs one more confirmation.');
+    case 'inuse': return L('硬盘上的文件正在使用，请关闭相关窗口和程序再试。', 'files on the drive are in use; close them and try again.');
+    case 'write': return L('写入硬盘失败（硬盘断开、只读或坏了），资料可能还在。', 'Writing to the drive failed (disconnected, read-only or faulty). Data may still be on it.');
+    case 'letter': return L('盘符不属于这块硬盘，请重新检测。', 'That drive letter is not on this disk. Rescan and try again.');
+    case 'busy': return L('另一个测试还在进行。', 'Another test is still running.');
+    case 'canceled': return L('已取消。', 'Canceled.');
+    default: return r.error || code || '';
+  }
+}
+
 function eraseCard(d, t) {
   const e = t.erase;
   const busy = running && running.kind === 'erase' && running.key === diskKey(d);
+  const pctTxt = (x) => (Math.floor((x || 0) * 10) / 10).toFixed(1);
   let body;
-  if (busy) body = `<div class="progress danger"><i style="width:${e?.phase === 'nvme' ? 50 : e?.pct || 0}%"></i></div><div class="small">${e?.phase === 'nvme' ? L('NVMe 格式化清除中，通常几秒到几分钟…', 'NVMe format in progress, usually seconds to minutes…') : L(`覆盖写零 ${(e?.pct || 0).toFixed(1)}% · ${mbps(e?.mbps)} MB/s`, `Overwriting with zeros ${(e?.pct || 0).toFixed(1)}% · ${mbps(e?.mbps)} MB/s`)}</div>`;
-  else if (e?.status === 'done') body = `<div class="cap-res ok">✔ ${L('擦除完成', 'Erase finished')}</div><div class="small">${e.method === 'nvme' ? L('用 NVMe 格式化清除。', 'Cleared with NVMe format.') : L(`整块硬盘已覆盖写零${e.errors ? `，有 ${e.errors} 处写入失败` : ''}。`, `Whole drive overwritten with zeros${e.errors ? `, ${e.errors} write errors` : ''}.`)}${L('硬盘现在是空的，需要重新分区才能用。', ' The drive is now blank and needs new partitions.')}</div>`;
-  else if (e?.status === 'error' || e?.error) body = `<div class="small st-bad">${L('擦除失败：', 'Erase failed: ')}${esc(e.code === 'inuse' ? L('硬盘上的文件正在使用，请关闭相关窗口和程序再试。', 'files on the drive are in use; close them and try again.') : e.code === 'system' || e.error === 'system' ? L('这是 Windows 系统盘，不能擦除。', 'this is the Windows disk; it cannot be erased.') : e.error || '')}</div>`;
+  if (busy) body = `<div class="progress danger"><i style="width:${e?.phase === 'nvme' ? 50 : e?.phase === 'verify' ? 100 : e?.pct || 0}%"></i></div><div class="small">${e?.phase === 'nvme' ? L('NVMe 格式化清除中，通常几秒到几分钟…', 'NVMe format in progress, usually seconds to minutes…') : e?.phase === 'verify' ? L('抽样读回检查是不是真的清空了…', 'Reading back samples to check the drive is really blank…') : L(`覆盖写零 ${(e?.pct || 0).toFixed(1)}% · ${mbps(e?.mbps)} MB/s`, `Overwriting with zeros ${(e?.pct || 0).toFixed(1)}% · ${mbps(e?.mbps)} MB/s`)}</div>`;
+  else if (e?.status === 'done') body = `<div class="cap-res ok">✔ ${L('擦除完成', 'Erase finished')}</div><div class="small">${e.method === 'nvme' ? L('用 NVMe 格式化清除，抽样读回确认是空的。', 'Cleared with NVMe format; read-back samples confirm it is blank.') : L('整块硬盘已覆盖写零，抽样读回确认是空的。', 'Whole drive overwritten with zeros; read-back samples confirm it is blank.')}${L('硬盘现在是空的，需要重新分区才能用。', ' The drive is now blank and needs new partitions.')}</div>`;
+  else if (e?.status === 'canceled') body = `<div class="cap-res bad">✖ ${L('擦除被停止', 'Erase stopped')}</div><div class="small st-bad">${L(`只擦了 ${pctTxt(e.pct)}%，资料没有清干净。卖出或送出前要重新擦除。`, `Only ${pctTxt(e.pct)}% was erased; the data is NOT gone. Erase it again before selling or giving it away.`)}</div>`;
+  else if (e?.incomplete) body = `<div class="cap-res bad">✖ ${L('擦除不完整，资料可能还在', 'Erase NOT complete: data may still be there')}</div><div class="small st-bad">${e.errors ? L(`有 ${e.errors} 处写入失败。`, `${e.errors} writes failed. `) : ''}${e.verifyBad ? L(`抽样读回有 ${e.verifyBad} 处还有资料。`, `${e.verifyBad} read-back samples still hold data. `) : ''}${L('这块盘不能当成已经清空，请换方法再擦或直接销毁。', 'Do not treat this drive as wiped. Erase it another way or destroy it.')}</div>`;
+  else if (e?.status === 'error' || e?.error) body = `<div class="small st-bad">${L('擦除失败：', 'Erase failed: ')}${esc(taskErrorText(e.code || e.error, e))}${e.code === 'write' && e.pct ? L(`（只擦了 ${pctTxt(e.pct)}%）`, ` (only ${pctTxt(e.pct)}% erased)`) : ''}</div>`;
   else body = `<div class="muted small">${L('卖出或送出旧硬盘前，彻底清除全部资料。NVMe 用硬盘自带的格式化清除，其他硬盘整块覆盖写零。', 'Wipes all data before selling or giving away a drive. NVMe uses the drive\'s own format; other drives are overwritten with zeros.')}</div>`;
-  const foot = busy ? `<div class="tool-status danger-txt"><span class="spin"></span>${L('擦除中，请勿拔出硬盘…', 'Erasing, do not unplug…')}</div>`
-    : d.isSystem ? `<div class="muted small">${L('Windows 系统盘不能擦除。', 'The Windows disk cannot be erased.')}</div>`
-    : `<div class="muted small">${L('会要求输入序列号确认', 'Asks for the serial number to confirm')}</div><button class="erase-go danger" ${running ? 'disabled' : ''}>${L('安全擦除…', 'Secure erase…')}</button>`;
+  const foot = busy ? `<div class="tool-status danger-txt"><span class="spin"></span>${L('擦除中，请勿拔出硬盘…', 'Erasing, do not unplug…')}</div>${e?.phase === 'zero' ? `<button class="erase-stop">${L('停止', 'Stop')}</button>` : ''}`
+    : d.protected ? `<div class="muted small">${L(`不能擦除：${esc(protectText(d.protectReasons))}。`, `Cannot erase: ${esc(protectText(d.protectReasons))}.`)}</div>`
+    : `<div class="muted small">${d.serial ? L('会要求输入序列号确认', 'Asks for the serial number to confirm') : L('会要求输入型号和容量确认', 'Asks for the model and size to confirm')}</div><button class="erase-go danger" ${running ? 'disabled' : ''}>${L('安全擦除…', 'Secure erase…')}</button>`;
   return `<div class="tool danger-tool"><h3>${L('安全擦除', 'Secure erase')}</h3>${body}<div class="tool-foot">${foot}</div></div>`;
 }
 
+// What the technician types to confirm: the serial, or (no serial, some USB bridges / RAID) the model and size.
+function eraseCode(d) { return d.serial ? d.serial : `${d.model} ${Math.round((d.sizeBytes || 0) / 1e9)}GB`; }
+const normCode = (x) => String(x || '').trim().replace(/\s+/g, ' ').toUpperCase();
+
 function openErase(d) {
   const f = $('#eraseForm');
-  const code = d.serial || `DISK${d.index}`;
+  const code = eraseCode(d);
   $('#eraseWhat').innerHTML = `<b>${esc(d.model)}</b><br>${esc(busText(d.bus))} · ${size(d.sizeBytes)} · ${L('序列号', 'S/N')} ${esc(d.serial || '-')}${letters(d) ? ` · ${L('盘符', 'Drive')} ${esc(letters(d))}` : ''}`;
-  $('#eraseTypeLbl').textContent = L(`请输入序列号确认：${code}`, `Type the serial number to confirm: ${code}`);
+  $('#eraseTypeLbl').textContent = d.serial ? L(`请输入序列号确认：${code}`, `Type the serial number to confirm: ${code}`) : L(`这块盘没有序列号，请输入型号和容量确认：${code}`, `This drive has no serial number. Type the model and size to confirm: ${code}`);
+  // D2: a drive with an EFI / boot partition may be the one some PC starts from: one more box to tick.
+  const bootRow = $('#eraseBoot');
+  if (bootRow) bootRow.hidden = !d.bootPart;
   f.reset();
   let wait = 5;
   const check = () => {
-    const ok = f.elements.backed.checked && f.elements.serial.value.trim().toUpperCase() === code.toUpperCase();
+    const ok = f.elements.backed.checked && normCode(f.elements.serial.value) === normCode(code) && (!d.bootPart || f.elements.bootok?.checked);
     $('#eraseGo').disabled = !ok || wait > 0;
     $('#eraseGo').textContent = wait > 0 ? L(`擦除（${wait}）`, `Erase (${wait})`) : L('擦除', 'Erase');
   };
@@ -228,18 +268,21 @@ function openErase(d) {
     if (!window.confirm(L(`最后确认：清除 ${d.model}（${size(d.sizeBytes)}）上的全部资料？`, `Last check: destroy all data on ${d.model} (${size(d.sizeBytes)})?`))) return;
     clearInterval(timer);
     $('#eraseDlg').close();
-    startTool(d, 'erase');
+    startTool(d, 'erase', { allowBoot: !!d.bootPart });
   };
   $('#eraseDlg').showModal();
 }
 
-async function startTool(d, kind) {
+// D1: send what the disk looks like on screen, so smartCheck can check it is still the same disk.
+const taskExtra = (d, more) => ({ serial: d.serial || '', model: d.model || '', sizeBytes: d.sizeBytes || 0, ...(more || {}) });
+
+async function startTool(d, kind, more) {
   const key = diskKey(d);
   tests[key] = { ...tests[key], [kind]: { status: 'running', results: {}, pct: 0 } };
   running = { kind, key };
   renderTools();
-  const r = await window.smartdisk.startTask(kind, d.index, d.letters?.[0]);
-  if (!r.ok) { running = null; tests[key][kind] = { status: 'error', error: r.error, code: r.error }; renderTools(); }
+  const r = await window.smartdisk.startTask(kind, d.index, d.letters?.[0], taskExtra(d, more));
+  if (!r.ok) { running = null; tests[key][kind] = { status: 'error', error: r.error, code: r.error, reasons: r.reasons }; renderTools(); }
 }
 
 function renderTools() {
@@ -258,6 +301,9 @@ function renderTools() {
     el4.querySelectorAll('button.go').forEach(b => b.onclick = () => startTool(d, b.dataset.kind));
     el4.querySelectorAll('button.cancel').forEach(b => b.onclick = () => window.smartdisk.cancelTask());
     el4.querySelectorAll('button.erase-go').forEach(b => b.onclick = () => openErase(d));
+    el4.querySelectorAll('button.erase-stop').forEach(b => b.onclick = () => {
+      if (window.confirm(L('现在停止的话，硬盘只擦了一部分，资料没有清干净。确定要停止吗？', 'If you stop now, the drive is only partly erased and data is still on it. Stop?'))) window.smartdisk.cancelTask();
+    });
   }
   el.querySelectorAll('button.go').forEach(b => b.onclick = async () => {
     const kind = b.dataset.kind;
@@ -266,8 +312,8 @@ function renderTools() {
     tests[key] = { ...tests[key], [kind]: { status: 'running', results: {}, pct: 0 } };
     running = { kind, key };
     renderTools();
-    const r = await window.smartdisk.startTask(kind, d.index, d.letters?.[0]);
-    if (!r.ok) { running = null; tests[key][kind] = { status: 'error', error: r.error }; renderTools(); }
+    const r = await window.smartdisk.startTask(kind, d.index, d.letters?.[0], taskExtra(d));
+    if (!r.ok) { running = null; tests[key][kind] = { status: 'error', error: taskErrorText(r.error, r) }; renderTools(); }
   });
   el.querySelectorAll('button.cancel').forEach(b => b.onclick = () => window.smartdisk.cancelTask());
 }
@@ -351,7 +397,7 @@ function bindSelfTest(d) {
     if (what === 'long' && !d.nvme && !window.confirm(L('长测可能要几个小时，期间可以正常用电脑，但不要关机。要开始吗？', 'A long test can take hours. You can use the PC, but do not shut it down. Start now?'))) return;
     b.disabled = true;
     const r = await window.smartdisk.selfTest(d.index, what);
-    if (!r.ok) { selfTests[diskKey(d)] = { ok: false, error: r.error }; }
+    if (!r.ok) { selfTests[diskKey(d)] = { ok: false, error: r.error === 'changed' || r.error === 'nodisk' ? taskErrorText(r.error) : r.error }; }
     setTimeout(() => refreshSelfTest(d), 1500);
   });
 }
@@ -859,7 +905,10 @@ function render() {
 
 async function scan() {
   $('#refresh').disabled = true;
-  try { data = await window.smartdisk.scan(); try { monitorState = await window.smartdisk.monitorState?.(); } catch {} try { historyData = (await window.smartdisk.history?.()) || {}; } catch {} render(); }
+  try { data = await window.smartdisk.scan();
+    // Results finished while this window was closed (e.g. an erase that was stopped) are kept in smartCheck: show them.
+    try { for (const [k, v] of Object.entries((await window.smartdisk.taskResults?.()) || {})) tests[k] = { ...v, ...(tests[k] || {}) }; } catch {}
+    try { monitorState = await window.smartdisk.monitorState?.(); } catch {} try { historyData = (await window.smartdisk.history?.()) || {}; } catch {} render(); }
   finally { $('#refresh').disabled = false; }
 }
 $('#refresh').addEventListener('click', scan);
