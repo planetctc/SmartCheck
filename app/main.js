@@ -17,6 +17,8 @@ const { L } = I18N;
 // Renamed from smartDisk to smartPC in 0.15.0 and to smartCheck in 0.18.0. Keep the old user-data folder so the single-instance lock,
 // the remembered skin and old settings carry over (shared data stays in %ProgramData%\smartDisk).
 app.setPath('userData', path.join(app.getPath('appData'), 'smartDisk'));
+// J4: Chromium stops drawing windows it thinks are covered; the GPU burn-in window must keep the card busy.
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 const { readSystemInfo, mergeSensors, sensorLevel } = require('./core/sysinfo');
 const limits = require('./core/limits');
 const burnin = require('./core/burnin');
@@ -87,10 +89,22 @@ function scanDisksOnly() {
     if (useMock) {
       return finish(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'helper', 'mock.json'), 'utf8')));
     }
-    execFile(exe, [], { windowsHide: true, timeout: 20000 }, (err, stdout) => {
-      try { finish(JSON.parse(stdout)); }
-      catch (e) { resolve({ version: 1, error: String(err || e), disks: [] }); }
-    });
+    // J3: one line per disk; a disk that hangs is reported by the helper as { hung: true } after 10 s. If the helper
+    // itself is stuck, keep the disks already read instead of showing "no drives".
+    const child = spawn(exe, ['--lines'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const parser = disksafe.lineCollector();
+    let done = false;
+    const end = (why) => {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      try { child.kill(); } catch {}
+      const r = parser.result(why);
+      if (r.disks.length || !r.error) finish(r); else resolve(r);
+    };
+    const timer = setTimeout(() => end('timeout'), 60000);
+    child.stdout.on('data', (chunk) => { if (parser.push(chunk.toString('utf8'))) end(); });
+    child.on('error', (e) => end(String(e.message || e)));
+    child.on('close', () => end('helper stopped'));
   });
 }
 
@@ -149,7 +163,7 @@ async function startTask(kind, wanted, letter, opts = {}) {
         Object.assign(acc, { pct: ev.pct, bad: ev.bad, slow: ev.slow, verySlow: ev.verySlow, mbps: ev.mbps, elapsed: ev.elapsed });
         (ev.cells || []).forEach((v, i) => { if (acc.cells) acc.cells[ev.from + i] = v; });
       }
-      if (ev.type === 'done') Object.assign(acc, { pct: 100, bad: ev.bad, slow: ev.slow, verySlow: ev.verySlow, seconds: ev.seconds, badLbas: ev.badLbas });
+      if (ev.type === 'done') Object.assign(acc, { pct: 100, bad: ev.bad, slow: ev.slow, verySlow: ev.verySlow, seconds: ev.seconds, badLbas: ev.badLbas, badRanges: ev.badRanges, badEstimated: !!ev.badEstimated });
     }
     if (ev.type === 'error') { acc.error = ev.message; if (ev.code) acc.code = ev.code; }
     send(ev);
@@ -232,9 +246,12 @@ async function selfTest(diskIndex, what) {
     const c = disksafe.checkTask('selftest', disk, fresh.disks, null);
     if (!c.ok) return { ok: false, error: c.error };
   }
+  // J8: remember the drive's last result before starting, so an old result is never taken as this test's.
+  let before = null;
+  if (what === 'short' || what === 'long') before = await runHelperJson(disksafe.helperArgs('selftest', disk, { what: 'status' }));
   const r = await runHelperJson(disksafe.helperArgs('selftest', disk, { what }));
-  if (r.ok && r.started && what !== 'abort') selfTestStarted[key] = what;
-  if (r.ok && what === 'status' && r.last && !r.running && selfTestStarted[key]) testResults[key] = { ...testResults[key], selftest: r.last };
+  if (r.ok && r.started && what !== 'abort') selfTestStarted[key] = { what, before: JSON.stringify(before?.last ?? null), sawRunning: false };
+  if (r.ok && what === 'status' && disksafe.selfTestAccept(selfTestStarted[key], r)) testResults[key] = { ...testResults[key], selftest: r.last };
   return r;
 }
 
@@ -301,7 +318,15 @@ async function smartaccState() {
 
 // ---- PDF report ----
 async function makeReport(form) {
-  const scan = lastScan || await scanDisks();
+  // J7: re-read the drives so pending sectors found during a two-hour scan / self-test / burn-in are in the report.
+  // Hardware and sensors stay from the last full scan. If reading fails, the old data is used and the report says when it is from.
+  let scan;
+  if (!lastScan) scan = await scanDisks();
+  else {
+    const fresh = await scanDisksOnly();
+    if (fresh.disks?.length && !fresh.partial && !fresh.error) { fresh.system = lastScan.system; lastScan = fresh; scan = fresh; }
+    else scan = { ...lastScan, staleDisks: true };
+  }
   const settings = saveSettings({ ...loadSettings(), technician: form.technician });
   const payload = {
     scan, settings, tests: testResults, history: history.load(historyFile()), version: app.getVersion(), lang: settings.lang,
@@ -750,12 +775,16 @@ function burnStart(opts = {}) {
       const p = spawn(helper, ['stress'], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
       p.stdout.once('data', d => { try { const j = JSON.parse(String(d).split('\n')[0]); run.engine = j.mode; run.threads = j.threads; } catch {} });
       p.on('error', () => {});
+      // J4: the stress program crashing or being blocked by antivirus used to go unnoticed (CPU at 4 %, "pass").
+      p.on('exit', code => { if (burn === b) run.cpuDied = code ?? -1; });
       b.cpu = { stop: () => { try { p.stdin.end(); } catch {} setTimeout(() => { try { p.kill(); } catch {} }, 1500); } };
     } catch { b.cpu = null; }
   }
-  if (run.cpu && !b.cpu) { b.cpu = burnin.startCpuLoad(); run.threads = b.cpu.threads; run.engine = 'js'; if (run.level === 'high' && !mock) run.level = 'std'; }
+  if (run.cpu && !b.cpu) { b.cpu = burnin.startCpuLoad(undefined, code => { if (burn === b) run.cpuDied = code ?? -1; }); run.threads = b.cpu.threads; run.engine = 'js'; if (run.level === 'high' && !mock) run.level = 'std'; }
   if (run.gpu) {
+    // J4: kept on top and not minimisable, so Windows does not stop drawing it (an idle GPU used to "pass").
     b.gpuWin = new BrowserWindow({ width: 640, height: 380, title: L('smartCheck 显卡烤机', 'smartCheck GPU burn-in'), icon: path.join(__dirname, 'icon.png'), autoHideMenuBar: true,
+      alwaysOnTop: true, minimizable: false,
       webPreferences: { preload: path.join(__dirname, 'burn-preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
     b.gpuWin.loadFile(path.join(__dirname, 'renderer', 'burn.html'));
     b.gpuWin.on('closed', () => { b.gpuWin = null; if (burn === b) run.gpuClosed = true; });
@@ -787,7 +816,7 @@ ipcMain.on('burn:gpuStat', (e, s) => {
   if (!burn || !s || typeof s !== 'object') return;
   const n = v => (Number.isFinite(+v) ? +v : 0);
   burn.run.gpuStat = { ok: !!s.ok, lost: !!s.lost, fps: n(s.fps), passes: n(s.passes), vramTargetMB: n(s.vramTargetMB), vramTestedMB: n(s.vramTestedMB),
-    rounds: n(s.rounds), errors: n(s.errors), badMB: Array.isArray(s.badMB) ? s.badMB.slice(0, 20).map(n) : [] };
+    rounds: n(s.rounds), errors: n(s.errors), hidden: !!(s.hidden || burn.run.gpuStat?.hidden), badMB: Array.isArray(s.badMB) ? s.badMB.slice(0, 20).map(n) : [] };
 });
 
 function burnFinish(status) {
@@ -835,7 +864,10 @@ ipcMain.handle('mem:start', (_e, o) => {
     if (ev.type === 'done') {
       if (!mem) return;   // only one end per test
       mem = null;
-      Object.assign(acc, { status: ev.stopped ? 'canceled' : ev.error ? 'error' : 'done', errors: ev.errors, bad: ev.bad, testedBytes: ev.testedBytes, lockedBytes: ev.lockedBytes ?? acc.lockedBytes, error: ev.error, finishedAt: new Date().toISOString() });
+      // J5: errors found always count; otherwise a test that reached less than 256 MB is a failure, not "no errors".
+      const o = memtest.outcome(ev, acc.lockedBytes);
+      Object.assign(acc, { status: ev.errors > 0 && !ev.stopped ? 'done' : o.status, errors: ev.errors, bad: ev.bad, testedBytes: ev.testedBytes, lockedBytes: ev.lockedBytes ?? acc.lockedBytes,
+        error: ev.errors > 0 ? undefined : o.error, partlyLocked: o.partlyLocked, finishedAt: new Date().toISOString() });
       if (acc.status === 'done') testResults.pc = { ...testResults.pc, mem: acc };
       send({ type: 'done', result: acc });
       return;

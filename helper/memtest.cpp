@@ -104,6 +104,11 @@ int runMemTest(int argc, char** argv) {
         blocks.push_back({ (volatile uint64_t*)p, (uint64_t)k * WORDS });
         out("{\"type\":\"alloc\",\"n\":" + std::to_string(k + 1) + ",\"of\":" + std::to_string(want) + "}");
     }
+    // J5: nothing could be reserved (little free memory, or security software refused): say so instead of "0 errors".
+    if (blocks.empty()) {
+        out("{\"type\":\"done\",\"errors\":0,\"bad\":[],\"testedBytes\":0,\"lockedBytes\":0,\"error\":\"nomem\",\"stopped\":" + std::string(g_stop ? "true" : "false") + "}");
+        return 0;
+    }
     out("{\"type\":\"start\",\"planBytes\":" + std::to_string((uint64_t)blocks.size() * BLOCK) + ",\"totalBytes\":" + std::to_string(ms.ullTotalPhys) +
         ",\"freeBytes\":" + std::to_string(ms.ullAvailPhys) + ",\"lockedBytes\":" + std::to_string(locked) + "}");
 

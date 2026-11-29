@@ -7,6 +7,7 @@
 //          the one picked in the app (code "changed"), so bad sectors are never recorded under another disk (D1).
 
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <winioctl.h>
 #include <cstdint>
@@ -16,6 +17,8 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <functional>
+#include <algorithm>
 #include "protect.h"
 
 static void emit(const char* fmt, ...) {
@@ -216,6 +219,45 @@ int runScan(int argc, char** argv) {
         if (upTo > lastCell) lastCell = upTo;
     };
 
+    // J6: a failed read is first checked for "the drive is gone" (USB box unplugged, drive dropped off the bus):
+    // that is not millions of bad sectors. Otherwise the chunk is narrowed down 1 MiB -> 64 KiB -> 4 KiB -> sector
+    // (good parts are skipped), with a time budget per chunk so a bad area cannot hang the scan for hours.
+    const double CHUNK_BUDGET = 20.0;           // seconds per 1 MiB chunk for re-reading a bad chunk
+    const int ALL_BAD_RUN = 64;                 // this many fully bad chunks in a row: skip 1 GiB as one bad area
+    const uint64_t SKIP = 1ull << 30;
+    auto gone = [](DWORD e) {
+        return e == ERROR_NO_SUCH_DEVICE || e == ERROR_DEVICE_NOT_CONNECTED || e == ERROR_NOT_READY ||
+               e == ERROR_INVALID_HANDLE || e == ERROR_DEV_NOT_EXIST || e == ERROR_MEDIA_CHANGED || e == ERROR_FILE_NOT_FOUND;
+    };
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;   // bad LBA ranges [first, last]
+    bool estimated = false, disconnected = false, rangesFull = false;
+    DWORD goneErr = 0;
+    auto markBad = [&](uint64_t off, uint64_t len) {
+        if (!len) return;
+        const uint64_t a = off / sector, b = (off + len - 1) / sector;
+        bad += b - a + 1;
+        for (uint64_t l = a; l <= b && badLbas.size() < 200; ++l) badLbas.push_back(l);
+        if (!ranges.empty() && ranges.back().second + 1 >= a) ranges.back().second = std::max(ranges.back().second, b);
+        else if (ranges.size() < 200) ranges.push_back({ a, b });
+        else rangesFull = true;
+    };
+    std::function<void(uint64_t, uint64_t, double)> probe = [&](uint64_t off, uint64_t len, double deadline) {
+        uint64_t step = len > 65536 ? 65536 : len > 4096 ? 4096 : sector;
+        if (step < sector) step = sector;
+        for (uint64_t o = off; o < off + len; o += step) {
+            const uint64_t l = std::min<uint64_t>(step, off + len - o);
+            if (now() > deadline) { markBad(o, off + len - o); estimated = true; return; }   // out of time: rest counts as bad
+            DWORD g = 0;
+            if (readAt(o, (DWORD)l, g)) continue;
+            DWORD e = GetLastError();
+            if (gone(e)) { disconnected = true; goneErr = e; return; }
+            if (l <= sector) markBad(o, l); else probe(o, l, deadline);
+            if (disconnected) return;
+        }
+    };
+    auto cellOf = [&](uint64_t p) { return std::min(CELLS - 1, int((p * CELLS) / total)); };
+    int allBadRun = 0;
+
     while (pos < total) {
         DWORD n = DWORD(total - pos < chunk ? total - pos : chunk);
         DWORD got = 0;
@@ -223,23 +265,46 @@ int runScan(int argc, char** argv) {
         bool ok = readAt(pos, n, got);
         double dt = now() - s;
         int state = 0;   // 0 ok, 1 slow, 2 very slow, 3 unreadable
+        uint64_t skipBytes = 0;
         if (!ok) {
-            // Re-read this chunk sector by sector to find the bad ones.
-            uint64_t badHere = 0;
-            for (uint64_t off = pos; off < pos + n; off += sector) {
-                DWORD g = 0;
-                if (!readAt(off, sector, g)) { ++badHere; if (badLbas.size() < 200) badLbas.push_back(off / sector); }
+            DWORD e = GetLastError();
+            uint64_t before = bad;
+            if (gone(e)) { disconnected = true; goneErr = e; }
+            else probe(pos, n, now() + CHUNK_BUDGET);
+            if (disconnected) {
+                CloseHandle(h);
+                VirtualFree(buf, 0, MEM_RELEASE);
+                emit("{\"type\":\"error\",\"code\":\"disconnected\",\"winerr\":%lu,\"pct\":%.2f,\"bad\":%llu,\"message\":\"the disk stopped responding during the scan (%lu)\"}",
+                     goneErr, 100.0 * pos / total, bad, goneErr);
+                return 1;
             }
-            bad += badHere;
-            if (badHere) state = 3;
-            else if (dt >= VERY_SLOW) { state = 2; ++verySlow; }
+            const uint64_t badHere = bad - before;
+            if (badHere) {
+                state = 3;
+                allBadRun = badHere * sector >= n ? allBadRun + 1 : 0;
+                if (allBadRun >= ALL_BAD_RUN && pos + n < total) {   // a large dead area: mark the next 1 GiB bad and move on
+                    skipBytes = std::min<uint64_t>(SKIP, total - pos - n) / sector * sector;
+                    allBadRun = 0; estimated = true;
+                }
+            } else {
+                allBadRun = 0;
+                if (dt >= VERY_SLOW) { state = 2; ++verySlow; }
+                else if (dt >= SLOW) { state = 1; ++slow; }
+            }
+        } else {
+            allBadRun = 0;
+            if (dt >= VERY_SLOW) { state = 2; ++verySlow; }
             else if (dt >= SLOW) { state = 1; ++slow; }
-        } else if (dt >= VERY_SLOW) { state = 2; ++verySlow; }
-        else if (dt >= SLOW) { state = 1; ++slow; }
+        }
 
-        int c = int((pos * CELLS) / total);
+        int c = cellOf(pos);
         if (state > cell[c]) cell[c] = state;
         pos += n;
+        if (skipBytes) {
+            markBad(pos, skipBytes);
+            for (int k = cellOf(pos); k <= cellOf(pos + skipBytes - 1); ++k) cell[k] = 3;
+            pos += skipBytes;
+        }
         int doneCell = int((pos * CELLS) / total) - 1;
         if (pos >= total) doneCell = CELLS - 1;
         if (doneCell > lastCell) flushCells(doneCell);
@@ -257,9 +322,11 @@ int runScan(int argc, char** argv) {
     CloseHandle(h);
     VirtualFree(buf, 0, MEM_RELEASE);
 
-    std::string lbas;
+    std::string lbas, rj;
     for (size_t i = 0; i < badLbas.size(); ++i) lbas += (i ? "," : "") + std::to_string(badLbas[i]);
-    emit("{\"type\":\"done\",\"bad\":%llu,\"slow\":%llu,\"verySlow\":%llu,\"seconds\":%.0f,\"badLbas\":[%s]}",
-         bad, slow, verySlow, now() - t0, lbas.c_str());
+    for (size_t i = 0; i < ranges.size(); ++i) rj += (i ? ",[" : "[") + std::to_string(ranges[i].first) + "," + std::to_string(ranges[i].second) + "]";
+    // bad = bad sectors (an estimate when a time budget ran out or a dead area was skipped).
+    emit("{\"type\":\"done\",\"bad\":%llu,\"badEstimated\":%s,\"slow\":%llu,\"verySlow\":%llu,\"seconds\":%.0f,\"badLbas\":[%s],\"badRanges\":[%s],\"badRangesTruncated\":%s}",
+         bad, estimated ? "true" : "false", slow, verySlow, now() - t0, lbas.c_str(), rj.c_str(), rangesFull ? "true" : "false");
     return 0;
 }

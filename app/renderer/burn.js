@@ -124,4 +124,6 @@ async function start() {
     requestAnimationFrame(loop);
   };
   requestAnimationFrame(loop);
+  // J4: hidden window = no frames = idle GPU. Say so right away (the loop above stops running while hidden).
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { st.hidden = true; api.report(st); } });
 }

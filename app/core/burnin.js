@@ -72,12 +72,25 @@ function evaluate(run, lim = {}) {
     if (run.gpuClosed && !run.gpuCrash) { worse('warn'); reasons.push(L('显卡烤机窗口中途被关掉了', 'The GPU burn-in window was closed early')); }
   }
   const gpuLoadAvg = vals('gpuLoad').length ? Math.round(vals('gpuLoad').reduce((a, b) => a + b, 0) / vals('gpuLoad').length) : null;
+  // J4: a burn-in only proves something when it read the temperatures and the load really was there.
+  const cpuTest = run.cpu !== false;
+  if (cpuTest && cpuMax == null) { worse('warn'); reasons.push(L('没有读到 CPU 温度，这次烤机不能证明散热正常', 'No CPU temperature was read, so this burn-in cannot show the cooling is OK')); }
+  if (run.gpu && gpuMax == null) { worse('warn'); reasons.push(L('没有读到显卡温度，这次烤机不能证明显卡散热正常', 'No GPU temperature was read, so this burn-in cannot show the GPU cooling is OK')); }
+  if (cpuTest && run.cpuDied != null) { worse('fail'); reasons.push(L('CPU 压力程序中途停止（可能被杀毒软件拦截或崩溃），CPU 后来没有在满载', 'The CPU load program stopped part-way (blocked by antivirus or crashed), so the CPU was not loaded')); }
+  // Load after the first minute (ramp-up). The median ignores short dips.
+  const cpuLoadMed = median(s.filter(x => x.t - t0 > 60000).map(x => x.cpuLoad).filter(v => v != null));
+  if (cpuTest && cpuLoadMed != null && cpuLoadMed < 85) { worse('warn'); reasons.push(L(`CPU 负载没有拉满（${Math.round(cpuLoadMed)}%），结果不可靠`, `The CPU was not fully loaded (${Math.round(cpuLoadMed)}%), so the result is not reliable`)); }
+  if (run.gpu && gpuLoadAvg != null && gpuLoadAvg < 70) { worse('warn'); reasons.push(L(`显卡负载只有 ${gpuLoadAvg}%（显卡窗口可能被挡住或最小化），结果不可靠`, `GPU load was only ${gpuLoadAvg}% (the GPU window may have been covered or minimised), so the result is not reliable`)); }
+  if (run.gpu && g?.hidden) { worse('warn'); reasons.push(L('显卡烤机窗口中途被挡住或最小化，显卡可能停下来了', 'The GPU burn-in window was covered or minimised, so the GPU may have stopped working')); }
+  if (run.gpu && g?.ok && !g.lost && !(g.rounds > 0)) { worse('warn'); reasons.push(L('显存检测一轮都没有完成', 'The VRAM check did not finish a single round')); }
   if (throttle) { worse('warn'); reasons.push(L(`CPU 因为过热降频约 ${throttle}%（${early} → ${late} MHz）`, `CPU slowed down about ${throttle}% from heat (${early} → ${late} MHz)`)); }
   if (run.status === 'canceled') verdict = verdict === 'fail' ? 'fail' : 'canceled';
   return {
     verdict, reasons, cpuMax, gpuMax, throttle, clockStart: early, clockEnd: late,
     cpuPowerMax: max(vals('cpuPower')), cpuFanMax: max(vals('cpuFan')), gpuLoadAvg,
-    vram: run.gpu && g ? { testedMB: g.vramTestedMB, rounds: g.rounds, errors: g.errors } : null,
+    cpuLoadMed: cpuLoadMed == null ? null : Math.round(cpuLoadMed),
+    // rounds 0 = nothing was compared: callers must not print "no errors" then.
+    vram: run.gpu && g ? { testedMB: g.vramTestedMB, rounds: g.rounds || 0, errors: g.errors } : null,
     seconds: Math.round((tN - t0) / 1000), noTemp: run.cpu === false ? gpuMax == null : cpuMax == null,
   };
 }
@@ -99,11 +112,18 @@ while (Atomics.load(stop, 0) === 0) {
   for (let i = 0; i < a.length; i++) { a[i] = Math.sqrt(a[i] * x + 1.5) * Math.sin(a[i]) + Math.cos(x); x = x * 1.0000001 + (i & 7) * 1e-9; }
   n = (n * 1103515245 + 12345) | 0;
 }`;
-function startCpuLoad(threads = os.cpus().length || 4) {
+// onDied(code): a worker ended before stop() (J4: the burn-in then cannot pass).
+function startCpuLoad(threads = os.cpus().length || 4, onDied = null) {
   const buf = new SharedArrayBuffer(4);
   const stop = new Int32Array(buf);
-  const workers = Array.from({ length: threads }, () => { const w = new Worker(WORKER, { eval: true, workerData: { stop: buf } }); w.on('error', () => {}); return w; });
-  return { threads, stop: () => { Atomics.store(stop, 0, 1); setTimeout(() => workers.forEach(w => w.terminate().catch(() => {})), 500); } };
+  let stopping = false;
+  const workers = Array.from({ length: threads }, () => {
+    const w = new Worker(WORKER, { eval: true, workerData: { stop: buf } });
+    w.on('error', () => {});
+    w.on('exit', code => { if (!stopping && onDied) onDied(code); });
+    return w;
+  });
+  return { threads, stop: () => { stopping = true; Atomics.store(stop, 0, 1); setTimeout(() => workers.forEach(w => w.terminate().catch(() => {})), 500); } };
 }
 
 module.exports = { pick, evaluate, thin, startCpuLoad, vramOf };

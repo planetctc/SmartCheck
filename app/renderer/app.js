@@ -151,7 +151,7 @@ function scanCard(d, t) {
     body = `<div class="cells">${sc.cells.map(v => `<i class="c${v}"></i>`).join('')}</div>
       <div class="scan-stats">
         <span>${L('进度', 'Progress')} <b>${(sc.pct || 0).toFixed(1)}%</b></span>
-        <span>${L('坏道', 'Bad')} <b class="${sc.bad ? 'st-bad' : ''}">${num(sc.bad || 0)}</b></span>
+        <span>${sc.badEstimated ? L('坏扇区（估计）', 'Bad sectors (est.)') : L('坏道', 'Bad')} <b class="${sc.bad ? 'st-bad' : ''}">${num(sc.bad || 0)}</b></span>
         <span>${L('慢区', 'Slow')} <b class="${sc.slow || sc.verySlow ? 'st-warn' : ''}">${num((sc.slow || 0) + (sc.verySlow || 0))}</b></span>
         <span>${L('速度', 'Speed')} <b>${mbps(sc.mbps)}</b> MB/s</span>
         ${busy && sc.pct > 0.2 ? `<span>${L('剩余约', 'About')} <b>${dur(sc.elapsed * (100 - sc.pct) / sc.pct)}</b>${L('', ' left')}</span>` : ''}
@@ -217,6 +217,7 @@ function taskErrorText(code, r = {}) {
     case 'bootpart': return L('这块盘有开机分区，需要再确认一次才能擦除。', 'This drive has a boot partition; it needs one more confirmation.');
     case 'inuse': return L('硬盘上的文件正在使用，请关闭相关窗口和程序再试。', 'files on the drive are in use; close them and try again.');
     case 'write': return L('写入硬盘失败（硬盘断开、只读或坏了），资料可能还在。', 'Writing to the drive failed (disconnected, read-only or faulty). Data may still be on it.');
+    case 'disconnected': return L('硬盘在扫描中断开了，没有回应（可能是硬盘或线材有问题）。', 'The drive stopped responding during the scan (the drive or its cable may be faulty).');
     case 'letter': return L('盘符不属于这块硬盘，请重新检测。', 'That drive letter is not on this disk. Rescan and try again.');
     case 'busy': return L('另一个测试还在进行。', 'Another test is still running.');
     case 'canceled': return L('已取消。', 'Canceled.');
@@ -377,6 +378,7 @@ function selfTestCard(d) {
   return `<div class="tool" id="selftest"><h3>SMART ${L('自检', 'self-test')}</h3>${body}<div class="tool-foot">${foot}</div></div>`;
 }
 
+const selfTestWait = {};   // disk key -> status polls left while waiting for a just-started test to show up
 async function refreshSelfTest(d) {
   const key = diskKey(d);
   try { selfTests[key] = await window.smartdisk.selfTest(d.index, 'status'); } catch (e) { selfTests[key] = { ok: false, error: String(e) }; }
@@ -388,7 +390,9 @@ async function refreshSelfTest(d) {
     if (gc) gc.outerHTML = gradeCard(cur, cur.summary);
   }
   clearTimeout(selfTestTimer);
-  if (selfTests[key]?.running) selfTestTimer = setTimeout(() => refreshSelfTest(d), 5000);
+  // J8: some drives show "running" only after a few seconds: keep asking for about 30 s after starting a test.
+  if (selfTests[key]?.running) { selfTestWait[key] = 0; selfTestTimer = setTimeout(() => refreshSelfTest(d), 5000); }
+  else if (selfTestWait[key] > 0) { selfTestWait[key]--; selfTestTimer = setTimeout(() => refreshSelfTest(d), 5000); }
 }
 
 function bindSelfTest(d) {
@@ -397,6 +401,7 @@ function bindSelfTest(d) {
     if (what === 'long' && !d.nvme && !window.confirm(L('长测可能要几个小时，期间可以正常用电脑，但不要关机。要开始吗？', 'A long test can take hours. You can use the PC, but do not shut it down. Start now?'))) return;
     b.disabled = true;
     const r = await window.smartdisk.selfTest(d.index, what);
+    if (r.ok && what !== 'abort') selfTestWait[diskKey(d)] = 6;
     if (!r.ok) { selfTests[diskKey(d)] = { ok: false, error: r.error === 'changed' || r.error === 'nodisk' ? taskErrorText(r.error) : r.error }; }
     setTimeout(() => refreshSelfTest(d), 1500);
   });
@@ -571,7 +576,7 @@ function diskRows() {
   return (data.disks || []).map((d, i) => {
     const s = d.summary, g = s.grade?.grade;
     return `<button class="drow" data-i="${i}"><span class="gl" style="background:${g ? color(GRADE_CLS[g]) : 'var(--unknown)'}">${g || '?'}</span>
-      <span><div class="m">${esc(d.model) || L('未知型号', 'Unknown model')}</div><div class="s">${[letters(d), busText(d.bus), size(d.sizeBytes), s.temperatureC != null ? s.temperatureC + ' °C' : '', d.smartOk ? '' : L('读不到 SMART', 'no SMART')].filter(Boolean).map(esc).join(' · ')}</div></span>
+      <span><div class="m">${esc(d.model) || L('未知型号', 'Unknown model')}</div><div class="s">${[letters(d), busText(d.bus), size(d.sizeBytes), s.temperatureC != null ? s.temperatureC + ' °C' : '', d.smartOk ? '' : d.hung ? L('没有回应', 'not responding') : L('读不到 SMART', 'no SMART')].filter(Boolean).map(esc).join(' · ')}</div></span>
       <span class="hb"><i style="width:${s.health || 0}%;background:${color(s.status)}"></i></span><span class="p" style="color:${color(s.status)}">${s.health != null ? s.health + '%' : '--'}</span></button>`;
   }).join('') || `<div class="muted small">${L('没有找到硬盘。', 'No drives found.')}</div>`;
 }
@@ -839,8 +844,9 @@ function renderDisk() {
     ${esc(busText(d.bus))} · ${size(d.sizeBytes)} · ${L('序列号', 'S/N')} ${esc(d.serial) || '-'} · ${L('固件', 'FW')} ${esc(d.firmware) || '-'} · ${L('磁盘', 'Disk')} ${d.index}${letters(d) ? ' · ' + L('盘符', 'Drive') + ' ' + esc(letters(d)) : ''}${esc(baseText)}</div></div>`;
 
   if (!d.smartOk) {
-    $('#detail').innerHTML = head + `<div class="hero"><div class="gauge-card">${gauge(null, 'unknown')}<div class="verdict">${statusText("unknown")}</div></div>
-      <div class="empty">${d.bus === 'usb' ? L(`这块硬盘通过 USB 硬盘盒连接，桥接芯片${d.usbId ? `（${esc(d.usbId)}）` : ''}不支持读取 SMART。请把硬盘直接接到主板 SATA / M.2 接口再检测。`, `This drive is in a USB enclosure whose bridge chip${d.usbId ? ` (${esc(d.usbId)})` : ''} does not pass SMART through. Connect it directly to a SATA / M.2 port to check it.`) : esc(s.reasons[0])}</div></div>`;
+    const hs = d.hung ? 'bad' : 'unknown';   // J3: not answering at all is red
+    $('#detail').innerHTML = head + `<div class="hero"><div class="gauge-card">${gauge(null, hs)}<div class="verdict" style="color:${color(hs)}">${d.hung ? L('硬盘没有回应', 'Drive not responding') : statusText('unknown')}</div></div>
+      <div class="empty">${d.hung ? esc(s.reasons[0]) : d.bus === 'usb' ? L(`这块硬盘通过 USB 硬盘盒连接，桥接芯片${d.usbId ? `（${esc(d.usbId)}）` : ''}不支持读取 SMART。请把硬盘直接接到主板 SATA / M.2 接口再检测。`, `This drive is in a USB enclosure whose bridge chip${d.usbId ? ` (${esc(d.usbId)})` : ''} does not pass SMART through. Connect it directly to a SATA / M.2 port to check it.`) : esc(s.reasons[0])}</div></div>`;
     return;
   }
   const banners = [];
@@ -1141,7 +1147,7 @@ function renderBurn() {
         <div class="burn-stats">
           ${burnStat(L('CPU 最高', 'CPU max'), r.cpuMax != null ? `${r.cpuMax} °C` : '-', lv(r.cpuMax, cw, cb))}
           ${run.gpu ? burnStat(L('显卡最高', 'GPU max'), r.gpuMax != null ? `${r.gpuMax} °C` : '-', lv(r.gpuMax, gw, gb)) : ''}
-          ${run.gpu && r.vram ? burnStat(L('显存检测', 'VRAM check'), r.vram.errors ? L(`${r.vram.errors} 次错误`, `${r.vram.errors} errors`) : `${vramText(r.vram.testedMB)} · ${L('没错误', 'OK')}`, r.vram.errors ? 'st-bad' : 'st-ok') : ''}
+          ${run.gpu && r.vram ? burnStat(L('显存检测', 'VRAM check'), r.vram.errors ? L(`${r.vram.errors} 次错误`, `${r.vram.errors} errors`) : r.vram.rounds > 0 ? `${vramText(r.vram.testedMB)} · ${r.vram.rounds} ${L('轮', 'rounds')} · ${L('没错误', 'OK')}` : L('没有完成', 'not done'), r.vram.errors ? 'st-bad' : r.vram.rounds > 0 ? 'st-ok' : 'st-warn') : ''}
           ${run.cpu === false ? burnStat(L('显卡负载', 'GPU load'), r.gpuLoadAvg != null ? `${r.gpuLoadAvg} %` : '-') : ''}
           ${run.cpu !== false ? burnStat(L('CPU 频率', 'CPU clock'), r.clockStart ? `${r.clockStart} → ${r.clockEnd || '-'} MHz` : '-', r.throttle ? 'st-warn' : '') : ''}
           ${run.cpu !== false ? burnStat(L('最高功耗', 'Max power'), r.cpuPowerMax != null ? `${r.cpuPowerMax} W` : '-') : ''}
@@ -1192,6 +1198,7 @@ window.renderMem = function renderMem() {
   } else {
     const lastHtml = last ? `<div class="burn-res"><div class="burn-verdict ${last.errors ? 'st-bad' : 'st-ok'}">${last.errors ? L(`发现 ${last.errors} 个错误`, `${last.errors} errors found`) : L('没有错误', 'No errors')}</div>
         <div class="small muted">${new Date(last.finishedAt).toLocaleString()} · ${L(`测了 ${gbOf(last.testedBytes)} GB / 共 ${gbOf(last.totalBytes)} GB`, `${gbOf(last.testedBytes)} GB of ${gbOf(last.totalBytes)} GB tested`)} · ${L(`${last.passes} 遍`, `${last.passes} pass(es)`)}</div>
+        ${last.partlyLocked ? `<div class="small st-warn">${L('部分内存没有锁定，可能测到页面文件，结果仅供参考。', 'Part of the memory could not be locked, so the page file may have been tested instead; treat the result with care.')}</div>` : ''}
         ${last.errors ? `<div class="small st-bad">${L('内存不稳定或有坏的内存条。可以关掉 XMP 再测，或一条一条测找出坏的那条。', 'Memory is unstable or a stick is bad. Turn off XMP and test again, or test one stick at a time to find the bad one.')}</div>` : ''}</div>` : '';
     const fullHtml = full ? `<div class="small ${full.ok ? 'st-ok' : 'st-bad'}">${L('上次 Windows 内存诊断：', 'Last Windows Memory Diagnostic: ')}${full.ok ? L('没有错误', 'no errors') : L('发现错误', 'errors found')} · ${new Date(full.time).toLocaleString()}</div>` : '';
     body = `<div class="small muted">${L('快速测试：把大部分空闲内存锁在实体内存里，用全部核心跑 14 种测试（地址、移动反转、随机数，和 MemTest86 同类），不用重启。Windows 自己正在用的内存测不到，要测全部请用完整测试。',
@@ -1216,7 +1223,7 @@ window.renderMem = function renderMem() {
 };
 window.smartdisk.onMem?.((ev) => {
   if (ev.type === 'start') { memState.running = true; memLive = { pct: 0 }; }
-  else if (ev.type === 'done') { memState = { ...memState, running: false, last: ev.result.status === 'done' ? ev.result : memState.last }; memLive = null; memErr = ev.result.status === 'error' ? ev.result.error || '?' : ''; }
+  else if (ev.type === 'done') { memState = { ...memState, running: false, last: ev.result.status === 'done' ? ev.result : memState.last }; memLive = null; memErr = ev.result.status === 'error' ? (ev.result.error === 'nomem' ? L('可用内存太少，没有测到（请关掉其他程序再测）', 'too little free memory, nothing was tested (close other programs and try again)') : ev.result.error || '?') : ''; }
   else memLive = ev;
   window.renderMem();
   if (ev.type !== 'start' && ev.type !== 'done') return refreshSteps();
