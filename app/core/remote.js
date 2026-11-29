@@ -38,7 +38,7 @@ function buildReport({ scan, alerts, device, key, customer, version, machine }) 
     v: 1, key, machine: machine || '', device: { id: device.id, secret: device.secret }, customer: String(customer || '').slice(0, 120), version,
     pc: { name: scan.computer?.name || '', os: scan.computer?.os || '' },
     disks: (scan?.disks || []).map(diskInfo),
-    alerts: (alerts || []).map(a => ({ id: a.id || '', model: a.model, serial: a.key, letters: a.letters || [], kind: a.kind || '', text: a.text || [] })),
+    alerts: (alerts || []).map(a => ({ id: a.id || '', model: a.model, serial: a.key, letters: a.letters || [], kind: a.kind || '', severity: a.severity || '', text: a.text || [] })),
     at: new Date().toISOString(),
   };
 }
