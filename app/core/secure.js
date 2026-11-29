@@ -42,16 +42,24 @@ function moveIn(oldFile, newFile) {
 
 // S4: is a downloaded update signed with PLANET's own certificate?
 //   sig  "<Status>|<Thumbprint>" from Get-AuthenticodeSignature
-//   pin  { thumbprint } written into the app at build time from the shop's certificate (app/signer.json)
+//   pin  { thumbprints: [...] } (or the 0.19.9 form { thumbprint }) written into the app at build time (app/signer.json)
 // The certificate is self-signed, so Windows reports UnknownError ("root not trusted") instead of Valid on customer
-// PCs; that is accepted only together with the exact certificate. A changed file is HashMismatch: refused.
+// PCs; that is accepted only together with one of the listed certificates. A changed file is HashMismatch: refused.
+// T4: the list holds the current certificate and the next one (secret CODESIGN_NEXT_THUMBPRINTS), so the shop can move
+// to a new certificate without every installed PC refusing updates: see docs/code-signing.md.
 // Returns null when fine, or the reason.
+function pinnedThumbprints(pin) {
+  if (!pin) return [];
+  const list = Array.isArray(pin.thumbprints) ? pin.thumbprints : [];
+  return [...list, pin.thumbprint].map(t => String(t || '').replace(/\s/g, '').toUpperCase()).filter(t => /^[0-9A-F]{40}$/.test(t));
+}
 function checkUpdateSignature(sig, pin) {
-  if (!pin || !pin.thumbprint) return null;   // a build without the certificate: nothing to compare with
+  const pins = pinnedThumbprints(pin);
+  if (!pins.length) return null;   // a build without the certificate: nothing to compare with
   const [status, thumb = ''] = String(sig || '').trim().split('|');
   if (status !== 'Valid' && status !== 'UnknownError') return `signature ${status || 'unknown'}`;
-  if (thumb.trim().toUpperCase() !== String(pin.thumbprint).toUpperCase()) return 'not signed by PLANET';
+  if (!pins.includes(thumb.trim().toUpperCase())) return 'not signed by PLANET';
   return null;
 }
 
-module.exports = { aclArgs, adminOnlyDir, moveIn, checkUpdateSignature };
+module.exports = { aclArgs, adminOnlyDir, moveIn, checkUpdateSignature, pinnedThumbprints };

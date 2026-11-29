@@ -333,7 +333,8 @@ window.smartdisk.onUpdate?.((u) => {
   if (!el) return;
   el.hidden = false;
   el.className = 'small ' + (u.phase === 'error' ? 'warn-txt' : 'upd-note');
-  el.textContent = u.phase === 'start' ? L('正在下载更新…', 'Downloading the update…')
+  el.textContent = u.phase === 'error' && u.signature ? L('更新文件的签名不对，没有安装。请联系 PLANET。', 'The update file is not signed correctly and was not installed. Please contact PLANET.')
+    : u.phase === 'start' ? L('正在下载更新…', 'Downloading the update…')
     : u.phase === 'progress' ? L(`正在下载更新… ${u.pct}%`, `Downloading the update… ${u.pct}%`)
     : u.phase === 'ready' ? L(`新版本 ${u.version || ''} 已下载好，关闭 smartCheck 时会自动安装。`, `Version ${u.version || ''} is downloaded and installs when smartCheck closes.`)
     : L('更新下载失败，请稍后再试。', 'The update download failed. Try again later.');
@@ -1017,16 +1018,27 @@ async function showMonitorTask() {
   try {
     const t = await window.smartdisk.monitorTaskInfo();
     const lines = [];
+    let offer = false;   // T6: moving the task to the signed-in account is a button now, not a side effect of Save
     if (t.task) lines.push(L(`背景监控会在 ${t.task} 用户登录时启动。`, `The background monitor starts when ${t.task} signs in.`));
-    else if (t.task === null) lines.push(L('无法确认背景监控任务（Windows 没有回应），按「保存」会重新建立。', 'Cannot check the background monitor task (Windows did not answer). Click Save to set it up again.'));
+    else if (t.task === null) { lines.push(L('无法确认背景监控任务（Windows 没有回应）。', 'Cannot check the background monitor task (Windows did not answer).')); offer = true; }
     else lines.push(L('背景监控任务还没有建立，按「保存」后会建立。', 'The background monitor task is not set up yet; it is created when you save.'));
-    if (t.task && t.user && t.task.toLowerCase().split('\\').pop() !== t.user.toLowerCase().split('\\').pop())
-      lines.push(L(`现在登录的是 ${t.user}，这个账号登录时不会启动。要改成这个账号，按「保存」。`, `${t.user} is signed in now; it will not start for this account. Click Save to switch to this account.`));
+    if (t.task && t.user && t.task.toLowerCase().split('\\').pop() !== t.user.toLowerCase().split('\\').pop()) {
+      lines.push(L(`现在登录的是 ${t.user}，这个账号登录时不会启动。如果这台电脑是 ${t.user} 在用，按下面的按钮改过来；技术员自己的账号就不要改。`,
+        `${t.user} is signed in now; it will not start for this account. If ${t.user} is the one using this PC, use the button below; do not switch it to a technician's own account.`));
+      offer = true;
+    }
     if (t.admin === false) {
       lines.push(L('这个账号是标准用户，背景监控不能运行。请把客户账号改成管理员，或者用管理员账号登录。', 'This account is a standard user; the background monitor cannot run. Make the customer account an administrator, or sign in with an administrator account.'));
       el.classList.add('warn-text');
     }
     el.textContent = lines.join(' ');
+    if (offer && t.user && window.smartdisk.monitorRetarget) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = L(`改成 ${t.user} 登录时启动`, `Start it when ${t.user} signs in`);
+      b.addEventListener('click', async () => { b.disabled = true; try { await window.smartdisk.monitorRetarget(); } catch {} showMonitorTask(); });
+      el.append(' ', b);
+    }
   } catch {}
 }
 

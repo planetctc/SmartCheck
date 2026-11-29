@@ -99,6 +99,7 @@ jobs:
         env:
           PFX: ${{ secrets.CODESIGN_PFX }}
           PFX_PW: ${{ secrets.CODESIGN_PASSWORD }}
+          NEXT_THUMBS: ${{ secrets.CODESIGN_NEXT_THUMBPRINTS }}
         run: |
           if (-not $env:PFX) { Write-Host "CODESIGN_PFX not set: building unsigned."; exit 0 }
           $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
@@ -112,7 +113,11 @@ jobs:
           # S4: this build only accepts updates signed with this same certificate. Its thumbprint (public) goes into
           # the app, and app-update.yml gets the publisher name so the updater checks every downloaded installer.
           $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $env:PFX_PW)
-          @{ thumbprint = $cert.Thumbprint; subject = $cert.Subject } | ConvertTo-Json -Compress | Set-Content -Encoding ascii app/signer.json
+          # T4: plus the certificate(s) the shop will move to next (secret CODESIGN_NEXT_THUMBPRINTS, comma separated,
+          # optional), so installed copies also accept updates signed with those. See docs/code-signing.md.
+          $thumbs = @($cert.Thumbprint) + @("$env:NEXT_THUMBS" -split '[,;\s]+' | Where-Object { $_ -match '^[0-9A-Fa-f]{40}$' } | ForEach-Object { $_.ToUpper() })
+          Write-Host "Updates accepted from certificates: $($thumbs -join ', ')"
+          @{ thumbprints = @($thumbs | Select-Object -Unique); subject = $cert.Subject } | ConvertTo-Json -Compress | Set-Content -Encoding ascii app/signer.json
           node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.build.win.verifyUpdateCodeSignature=true;fs.writeFileSync('package.json',JSON.stringify(p,null,2))"
           "SIGNED_BUILD=1" >> $env:GITHUB_ENV
           # electron-builder signs smartCheck.exe, the installer and the uninstaller with the same certificate.
