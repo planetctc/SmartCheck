@@ -707,7 +707,7 @@ function bindPawnio() {
     $('#pawnioBtn').disabled = true; $('#pawnioMsg').textContent = L('正在下载和安装…', 'Downloading and installing…');
     const r = await window.smartdisk.installSensors().catch(e => ({ ok: false, error: e.message }));
     if (r.ok) { $('#pawnioMsg').textContent = r.reboot ? L('装好了，重启电脑后生效。', 'Installed. Restart the PC to use it.') : L('装好了，正在重新检测…', 'Installed. Scanning again…'); if (!r.reboot) scan(); }
-    else { $('#pawnioMsg').textContent = r.canceled ? '' : L('安装失败：', 'Install failed: ') + (r.error || ''); $('#pawnioBtn').disabled = false; }
+    else { $('#pawnioMsg').textContent = r.canceled ? '' : L('安装失败：', 'Install failed: ') + (r.error === 'hash' || r.error === 'signer' ? L('下载到的安装程序和官方版本不一样（可能被改过），为了安全没有安装。', 'the downloaded installer is not the official one (it may have been changed), so it was not installed.') : r.error || ''); $('#pawnioBtn').disabled = false; }
   });
 }
 const pageHead = (t, sub) => `<div class="head"><h1>${t}</h1>${sub ? `<div class="meta">${sub}</div>` : ''}</div>`;
@@ -1033,7 +1033,13 @@ async function showMonitorTask() {
 // ---- smartAcc link state ----
 async function showSmartAcc() {
   const f = $('#setForm');
-  try { f.elements.smartaccPwIn.placeholder = (await window.smartdisk.settings()).smartaccPw ? L('已保存（要改才填）', 'Saved (type to change)') : ''; } catch {}
+  try {
+    const s = await window.smartdisk.settings();
+    f.elements.smartaccPwIn.placeholder = s.smartaccPwState === 'other-user' ? L('请重新输入密码', 'Type the password again')
+      : s.smartaccPw ? L('已保存（要改才填）', 'Saved (type to change)') : '';
+    $('#saPwHint').textContent = s.smartaccPwState === 'other-user'
+      ? L('密码是在另一个 Windows 用户下保存的，这个用户读不到，请重新输入。', 'The password was saved under another Windows user and cannot be read here. Please type it again.') : '';
+  } catch {}
   $('#saState').textContent = L('正在找 smartAcc…', 'Looking for smartAcc…');
   let st = null;
   try { st = await window.smartdisk.smartaccState(); } catch {}

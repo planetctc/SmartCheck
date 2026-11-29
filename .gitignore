@@ -2,3 +2,4 @@ node_modules/
 dist/
 helper/build/
 third_party/
+app/signer.json

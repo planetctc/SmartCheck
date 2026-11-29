@@ -1,0 +1,154 @@
+// Batch 4 of the 0.19.5 audit (S1 / S2): the Cloudflare back office, run against schema.sql in a local SQLite
+// database that stands in for D1. Needs Node 22+ (node:sqlite); skipped on older Node.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+
+let sqlite = null;
+try { sqlite = require('node:sqlite'); } catch {}
+const skip = !sqlite && 'node:sqlite not available';
+
+// Minimal D1: prepare().bind().first() / all() / run(), and batch() in one transaction.
+function fakeD1() {
+  const db = new sqlite.DatabaseSync(':memory:');
+  db.exec(fs.readFileSync(path.join(__dirname, '..', 'cloudflare', 'schema.sql'), 'utf8'));
+  const stmt = (sql, args = []) => ({
+    bind: (...a) => stmt(sql, a),
+    first: async () => db.prepare(sql).get(...args) ?? null,
+    all: async () => ({ results: db.prepare(sql).all(...args) }),
+    run: async () => { const r = db.prepare(sql).run(...args); return { meta: { changes: Number(r.changes) } }; },
+  });
+  return {
+    db,
+    prepare: (sql) => stmt(sql),
+    batch: async (list) => { db.exec('BEGIN'); try { const out = []; for (const s of list) out.push(await s.run()); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } },
+  };
+}
+
+async function load() { return (await import(path.join(__dirname, '..', 'cloudflare', 'src', 'worker.js'))).default; }
+const ctx = () => { const jobs = []; return { jobs, waitUntil: (p) => jobs.push(p) }; };
+const login = (pw, ip = '1.2.3.4') => new Request('https://x.workers.dev/login', { method: 'POST', body: new URLSearchParams({ pw }), headers: { 'cf-connecting-ip': ip } });
+
+test('S1: ten wrong passwords lock that address out, even with the right password', { skip }, async () => {
+  const w = await load(), DB = fakeD1(), env = { DB, DASH_PASSWORD: 'right-one' };
+  const realTimeout = global.setTimeout;
+  global.setTimeout = (fn) => realTimeout(fn, 0);   // skip the 1 s delay per wrong password
+  try {
+    for (let i = 0; i < 10; i++) await w.fetch(login('wrong'), env, ctx());
+    const locked = await (await w.fetch(login('right-one'), env, ctx())).text();
+    assert.match(locked, /15 分钟/);
+    const other = await w.fetch(login('right-one', '5.6.7.8'), env, ctx());   // another address is not locked
+    assert.equal(other.status, 303);
+  } finally { global.setTimeout = realTimeout; }
+});
+
+test('S1: a right password clears the failed attempts', { skip }, async () => {
+  const w = await load(), DB = fakeD1(), env = { DB, DASH_PASSWORD: 'pw' };
+  const realTimeout = global.setTimeout;
+  global.setTimeout = (fn) => realTimeout(fn, 0);
+  try {
+    for (let i = 0; i < 5; i++) await w.fetch(login('x'), env, ctx());
+    assert.equal((await w.fetch(login('pw'), env, ctx())).status, 303);
+    assert.equal(DB.db.prepare('SELECT COUNT(*) c FROM login_fail').get().c, 0);
+  } finally { global.setTimeout = realTimeout; }
+});
+
+test('S2: PCs that stopped reporting are emailed once a day, and not again until they come back', { skip }, async () => {
+  const w = await load(), DB = fakeD1();
+  const sent = [];
+  const realFetch = global.fetch;
+  global.fetch = async (url, opts) => { sent.push({ url, body: JSON.parse(opts.body) }); return new Response('{}'); };
+  try {
+    const ago = (d) => new Date(Date.now() - d * 86400e3).toISOString();
+    const add = (id, cust, last, worst) => DB.db.prepare("INSERT INTO devices (id, secret, customer, pc, last_seen, worst) VALUES (?, 's', ?, 'PC', ?, ?)").run(id, cust, last, worst);
+    add('a', '陈先生', ago(4), 'good');    // fine drives, 4 days: listed
+    add('b', 'Ali', ago(2), 'good');       // fine drives, 2 days: not yet
+    add('c', 'Mei', ago(1.5), 'bad');      // bad drive, 1.5 days: listed
+    add('d', 'Tan', ago(0.2), 'bad');      // reported today: not listed
+    const env = { DB, RESEND_KEY: 'k' };
+    const c1 = ctx(); await w.scheduled({}, env, c1); await Promise.all(c1.jobs);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].body.subject, /2 台/);
+    assert.match(sent[0].body.text, /陈先生/);
+    assert.match(sent[0].body.text, /Mei.*危险/);
+    assert.doesNotMatch(sent[0].body.text, /Ali|Tan/);
+    const c2 = ctx(); await w.scheduled({}, env, c2); await Promise.all(c2.jobs);
+    assert.equal(sent.length, 1);   // already reported
+  } finally { global.fetch = realFetch; }
+});
+
+test('S1: the rate counter counts per window', { skip }, async () => {
+  const DB = fakeD1();
+  // Same statement the worker uses.
+  const q = "INSERT INTO rate (k, n, exp) VALUES (?, 1, ?) ON CONFLICT(k) DO UPDATE SET n = n + 1 RETURNING n";
+  let n;
+  for (let i = 0; i < 31; i++) n = DB.db.prepare(q).get('dev:x:1', 'e').n;
+  assert.equal(n, 31);
+  assert.equal(DB.db.prepare(q).get('dev:x:2', 'e').n, 1);
+});
+
+test('S1 / S2: schema.sql can run again on an existing database (it runs on every deploy)', { skip }, () => {
+  const DB = fakeD1();
+  DB.db.exec(fs.readFileSync(path.join(__dirname, '..', 'cloudflare', 'schema.sql'), 'utf8'));
+});
+
+// Reports need a licence key. The real signing key never leaves the shop, so these tests load a copy of the worker
+// whose public key is swapped for a throw-away test key.
+const crypto = require('crypto');
+const os = require('os');
+async function loadWithTestKey() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pub = publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'cloudflare', 'src', 'worker.js'), 'utf8').replace(/const PUB = '[^']+'/, `const PUB = '${pub}'`);
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-w-')), 'worker.mjs');
+  fs.writeFileSync(file, src);
+  const w = (await import(file)).default;
+  const key = (p) => { const pl = Buffer.from(JSON.stringify({ p: 'smartdisk', n: 'PLANET', ...p })); return pl.toString('base64url') + '.' + crypto.sign(null, pl, privateKey).toString('base64url'); };
+  return { w, key };
+}
+const dev = (i) => ({ id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, secret: 'secret-secret-secret-' + i });
+const reportReq = (body) => new Request('https://x.workers.dev/api/report', { method: 'POST', body: JSON.stringify(body) });
+const alertOf = (id, kind = 'health') => ({ id, model: 'WD', serial: 'S1', kind, letters: [], text: ['坏道 0 → 8'] });
+
+test('S1: a key made for one computer is refused from another', { skip }, async () => {
+  const { w, key } = await loadWithTestKey(), DB = fakeD1(), env = { DB };
+  const k = key({ m: 'AAAA-BBBB-CCCC-DDDD' });
+  assert.equal((await w.fetch(reportReq({ key: k, machine: 'XXXX-0000-0000-0000', device: dev(1), disks: [] }), env, ctx())).status, 403);
+  assert.equal((await w.fetch(reportReq({ key: k, device: dev(1), disks: [] }), env, ctx())).status, 403);
+  assert.equal((await w.fetch(reportReq({ key: k, machine: 'aaaa-bbbb-cccc-dddd', device: dev(1), disks: [] }), env, ctx())).status, 200);
+  // A shop key without a computer works on any PC.
+  assert.equal((await w.fetch(reportReq({ key: key({}), device: dev(2), disks: [] }), env, ctx())).status, 200);
+});
+
+test('S1: more than 30 uploads an hour from one PC are refused, nothing is stored', { skip }, async () => {
+  const { w, key } = await loadWithTestKey(), DB = fakeD1(), env = { DB }, k = key({});
+  for (let i = 0; i < 30; i++) assert.equal((await w.fetch(reportReq({ key: k, device: dev(1), disks: [] }), env, ctx())).status, 200);
+  const r = await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts: [alertOf('z')] }), env, ctx());
+  assert.equal(r.status, 429);
+  assert.equal(DB.db.prepare('SELECT COUNT(*) c FROM events').get().c, 0);
+});
+
+test('S1: at most 20 new PCs a day per key', { skip }, async () => {
+  const { w, key } = await loadWithTestKey(), DB = fakeD1(), env = { DB }, k = key({});
+  for (let i = 0; i < 20; i++) assert.equal((await w.fetch(reportReq({ key: k, device: dev(i), disks: [] }), env, ctx())).status, 200);
+  assert.equal((await w.fetch(reportReq({ key: k, device: dev(99), disks: [] }), env, ctx())).status, 429);
+  assert.equal((await w.fetch(reportReq({ key: k, device: dev(3), disks: [] }), env, ctx())).status, 200);   // known PCs still report
+});
+
+test('S1: the same alert is emailed once a day, but every one is listed; the email waits until after the answer', { skip }, async () => {
+  const { w, key } = await loadWithTestKey(), DB = fakeD1(), env = { DB, RESEND_KEY: 'k' }, k = key({});
+  const sent = [];
+  const realFetch = global.fetch;
+  global.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); return new Response('{}'); };
+  try {
+    const c0 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [] }), env, c0); await Promise.all(c0.jobs);   // "connected" email
+    const c1 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts: [alertOf('a1')] }), env, c1);
+    assert.equal(c1.jobs.length, 1);
+    await Promise.all(c1.jobs);
+    const c2 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts: [alertOf('a2')] }), env, c2); await Promise.all(c2.jobs);
+    const c3 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts: [alertOf('a3', 'missing')] }), env, c3); await Promise.all(c3.jobs);
+    assert.equal(sent.length, 3);   // connected, first health alert, the "missing" alert (another kind)
+    assert.equal(DB.db.prepare('SELECT COUNT(*) c FROM events').get().c, 3);
+  } finally { global.fetch = realFetch; }
+});

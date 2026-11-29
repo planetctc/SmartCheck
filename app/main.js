@@ -27,6 +27,7 @@ const battery = require('./core/battery');
 const sensors = require('./core/sensors');
 const disksafe = require('./core/disksafe');
 const { readJson, writeJsonSafe } = require('./core/jsonfile');
+const secure = require('./core/secure');
 
 let win = null;
 let lastScan = null;
@@ -423,8 +424,15 @@ let alertWin = null;
 let pendingAlerts = [];
 
 const monitorFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'monitor.json');
-const licenseFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'license.key');
-const deviceFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'device.json');
+// S4: the licence key and the device secret live in an admin-only folder (moved there from older versions).
+const dataDir = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk');
+function privateFile(name) {
+  const dir = path.join(dataDir(), 'private');
+  secure.adminOnlyDir(dir);
+  return secure.moveIn(path.join(dataDir(), name), path.join(dir, name));
+}
+const licenseFile = () => privateFile('license.key');
+const deviceFile = () => privateFile('device.json');
 const historyFile = () => path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'history.json');
 // M6: written safely and read with a backup, so a power cut cannot turn monitoring back on or wipe the baselines.
 function loadMonitor() { const m = readJson(monitorFile(), null); return m && typeof m === 'object' ? m : { enabled: true, disks: {} }; }
@@ -483,7 +491,7 @@ async function remoteSend(scan, alerts, force) {
     if (!license.status(licenseFile()).licensed) return { ok: false, skipped: 'nolicense' };
     if (!remoteUrl()) return { ok: false, skipped: 'nourl' };
     let key = ''; try { key = fs.readFileSync(licenseFile(), 'utf8').trim(); } catch {}
-    const r = await remote.send({ url: remoteUrl(), key, customer: loadSettings().remoteCustomer, version: app.getVersion(), deviceFile: deviceFile(), scan, alerts, force });
+    const r = await remote.send({ url: remoteUrl(), key, machine: license.machineId(), customer: loadSettings().remoteCustomer, version: app.getVersion(), deviceFile: deviceFile(), scan, alerts, force });
     if (!r.skipped) remoteLast = { ...r, at: new Date().toISOString() };
     return r;
   } catch (e) { return { ok: false, error: e.message }; }   // not delivered: the alerts stay in the outbox
@@ -770,7 +778,10 @@ ipcMain.handle('license:set', (_e, key) => {
 ipcMain.handle('remote:test', async () => remoteSend(lastScan || await scanDisksOnly(), [], true));
 ipcMain.handle('alert:action', (_e, a) => alertAction(String(a)));
 ipcMain.handle('app:version', () => app.getVersion());
-ipcMain.handle('settings:get', () => { const s = loadSettings(); return { ...s, smartaccPw: s.smartaccPw ? '1' : '', monitorOn: loadMonitor().enabled !== false ? '1' : '' }; });
+// S5: the smartAcc password is encrypted for the Windows user who saved it (DPAPI). Under another user it cannot be
+// read; Settings then asks to type it again instead of smartAcc later saying "wrong password".
+const pwState = (v) => !v ? '' : decryptPw(v) ? 'ok' : 'other-user';
+ipcMain.handle('settings:get', () => { const s = loadSettings(); return { ...s, smartaccPw: s.smartaccPw ? '1' : '', smartaccPwState: pwState(s.smartaccPw), monitorOn: loadMonitor().enabled !== false ? '1' : '' }; });
 ipcMain.handle('settings:save', (_e, v) => {
   v = { ...(v || {}) };
   // The smartAcc password arrives in plain text only when it was typed; store it encrypted, keep the old one otherwise.
@@ -794,7 +805,7 @@ ipcMain.handle('sensors:install', async () => {
     detail: L('读取 CPU 温度、主板风扇和电压需要这个驱动。会从 PawnIO 官方 GitHub 下载有数字签名的安装程序，装好后以后都不用再装。',
       'Reading CPU temperatures, board fans and voltages needs this driver. The signed installer is downloaded from PawnIO\'s official GitHub; it is installed once.') });
   if (r.response !== 0) return { ok: false, canceled: true };
-  return sensors.installPawnIO();
+  return sensors.installPawnIO(path.join(dataDir(), 'tmp'));
 });
 // ---- live sensors on the hardware page ----
 // While the hardware page (or the temperature step) is open, smartdisk-sensors.exe --watch reads every 2 s and the

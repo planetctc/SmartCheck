@@ -5,7 +5,26 @@
 // window, the update was already downloaded, the quiet flag swallowed the "ready" dialog and nothing seemed to
 // happen. Now a downloaded update is remembered and the window always shows progress and the restart dialog.
 const { app, dialog, BrowserWindow } = require('electron');
+const fs = require('fs'), path = require('path');
+const { execFile } = require('child_process');
 const { L } = require('../renderer/i18n');
+const secure = require('./secure');
+
+// S4: every update installer must be signed with the same PLANET certificate this copy was built with (its thumbprint
+// is written into app/signer.json by the build when the certificate is configured). Without the file (unsigned
+// build) nothing is checked, as before.
+function signerPin() {
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'signer.json'), 'utf8')); } catch { return null; }
+}
+function verifyPlanetSignature(_publisherNames, file) {
+  const pin = signerPin();
+  if (!pin || !pin.thumbprint) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `$s = Get-AuthenticodeSignature -LiteralPath '${String(file).replace(/'/g, "''")}'; "$($s.Status)|$($s.SignerCertificate.Thumbprint)"`],
+    { windowsHide: true, timeout: 60000 }, (err, out) => resolve(err ? 'cannot check the signature' : secure.checkUpdateSignature(out, pin)));
+  });
+}
 
 let updater = null;
 let downloading = false;
@@ -67,6 +86,7 @@ function getUpdater() {
     autoUpdater.autoDownload = false;
     autoUpdater.allowDowngrade = false;
     autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.verifyUpdateCodeSignature = verifyPlanetSignature;   // S4
     autoUpdater.on('download-progress', p => { if (showDialog) status('progress', { pct: Math.round(p.percent || 0) }); });
     autoUpdater.on('update-downloaded', info => {
       downloading = false;

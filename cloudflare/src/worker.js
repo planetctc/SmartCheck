@@ -11,6 +11,16 @@
 const PUB = 'MCowBQYDK2VwAyEAv47aHbwc/+JdfJ3RxL26W0lFlbVQH0odWVzYoe/C7W4=';
 const MAX_BODY = 64 * 1024;
 const OFFLINE_MS = 3 * 86400e3;
+const PUBLIC_URL = 'https://smartdisk-remote.planetctc.workers.dev';   // for links in the daily offline email
+// S1: limits. One licence key is used on every customer PC of the shop, so the per-key limits are wide; they only stop
+// someone with a copied key from flooding the shop's mailbox and the database.
+const LIMIT = {
+  devHour: 30,       // uploads per PC per hour (the monitor sends at most 4, plus the shop's "upload now")
+  keyHour: 2000,     // uploads per licence key per hour (all its PCs together)
+  newDay: 20,        // new PCs per licence key per day
+  notifyMs: 86400e3, // the same alert (PC + drive + kind) is emailed at most once a day; it is still listed on the page
+  loginFails: 10, loginWindowMs: 15 * 60e3, loginLockMs: 15 * 60e3,
+};
 const COOKIE = 'sdr';
 
 const enc = new TextEncoder();
@@ -37,8 +47,16 @@ async function verifyLicence(key) {
   } catch { return null; }
 }
 
+// S1: fixed-window counters in D1 (table rate). Returns the count after this hit.
+async function hit(env, key, windowMs) {
+  const bucket = Math.floor(Date.now() / windowMs), exp = new Date((bucket + 1) * windowMs).toISOString();
+  const r = await env.DB.prepare('INSERT INTO rate (k, n, exp) VALUES (?, 1, ?) ON CONFLICT(k) DO UPDATE SET n = n + 1 RETURNING n')
+    .bind(`${key}:${bucket}`, exp).first();
+  return r?.n || 1;
+}
+
 // ---- reports from customer PCs ----
-async function report(req, env) {
+async function report(req, env, ctx) {
   const len = Number(req.headers.get('content-length') || 0);
   if (len > MAX_BODY) return json({ ok: false, error: 'too large' }, 413);
   let b;
@@ -46,11 +64,17 @@ async function report(req, env) {
   catch { return json({ ok: false, error: 'bad json' }, 400); }
   const lic = await verifyLicence(b.key);
   if (!lic) return json({ ok: false, error: 'licence' }, 403);
+  // S1: a key made for one computer (--machine) only works from that computer.
+  if (lic.m && String(b.machine || '').toUpperCase() !== String(lic.m).toUpperCase()) return json({ ok: false, error: 'machine' }, 403);
   const id = str(b.device?.id, 64), secret = str(b.device?.secret, 128);
   if (!/^[0-9a-f-]{36}$/.test(id) || secret.length < 20) return json({ ok: false, error: 'device' }, 400);
+  const keyId = `${str(lic.n, 80)}|${String(b.key).trim().split('.')[1].slice(0, 16)}`;
+  if (await hit(env, 'key:' + keyId, 3600e3) > LIMIT.keyHour || await hit(env, 'dev:' + id, 3600e3) > LIMIT.devHour)
+    return json({ ok: false, error: 'rate' }, 429);
   const sh = await sha256(secret);
   const old = await env.DB.prepare('SELECT secret, customer, disks, worst FROM devices WHERE id=?').bind(id).first();
   if (old && old.secret !== sh) return json({ ok: false, error: 'device' }, 403);
+  if (!old && await hit(env, 'new:' + keyId, 86400e3) > LIMIT.newDay) return json({ ok: false, error: 'rate' }, 429);
 
   const disks = (Array.isArray(b.disks) ? b.disks : []).slice(0, 24).map(d => ({
     model: str(d.model, 80), serial: str(d.serial, 60), bus: str(d.bus, 12), sizeBytes: Number(d.sizeBytes) || 0,
@@ -85,16 +109,32 @@ async function report(req, env) {
     alerts.push(a);
   }
   if (alerts.length) await env.DB.prepare('DELETE FROM alert_ids WHERE at < ?').bind(new Date(Date.now() - 90 * 864e5).toISOString()).run();
-  if (alerts.length) await notify(env, req, { customer: customer || old?.customer, pc: str(b.pc?.name, 80), alerts });
-  else if (!old) await notify(env, req, { customer, pc: str(b.pc?.name, 80), alerts: [], first: true });
+  // S2: it is back online.
+  await env.DB.prepare('DELETE FROM offline_notices WHERE device_id=?').bind(id).run();
+  // S1: email each alert (PC + drive + kind) at most once a day; all of them are still listed on the page.
+  const mail = [];
+  for (const a of alerts) {
+    const since = new Date(Date.now() - LIMIT.notifyMs).toISOString();
+    const r = await env.DB.prepare(`INSERT INTO notified (device_id, serial, kind, at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(device_id, serial, kind) DO UPDATE SET at = excluded.at WHERE notified.at < ?`)
+      .bind(id, str(a.serial, 60), str(a.kind, 20), now, since).run();
+    if (r.meta?.changes) mail.push(a);
+  }
+  // S1: the email / Telegram calls run after the answer, so the PC does not wait for them.
+  const origin = new URL(req.url).origin;
+  if (mail.length) ctx.waitUntil(notify(env, origin, { customer: customer || old?.customer, pc: str(b.pc?.name, 80), alerts: mail }));
+  else if (!old) ctx.waitUntil(notify(env, origin, { customer, pc: str(b.pc?.name, 80), alerts: [], first: true }));
   return json({ ok: true });
 }
 
 // Alerts go by email (Resend, free tier: sign up with the shop mailbox, no domain setup needed) and/or Telegram.
-async function notify(env, req, { customer, pc, alerts, first }) {
-  const origin = new URL(req.url).origin;
-  const subject = first ? `smartCheck：${customer || pc} 已连上后台` : `⚠️ smartCheck 硬盘提醒：${customer || '-'}（${pc}）`;
-  const lines = first
+async function notify(env, origin, { customer, pc, alerts, first, offline }) {
+  const subject = offline ? `⚠️ smartCheck：${offline.length} 台客户电脑没有上线`
+    : first ? `smartCheck：${customer || pc} 已连上后台` : `⚠️ smartCheck 硬盘提醒：${customer || '-'}（${pc}）`;
+  const lines = offline
+    ? ['下面这些电脑很久没有上传了（可能硬盘坏到开不了机，也可能只是关机、没网或卸载了）。建议联系客户：', '',
+      ...offline.map(d => `• ${d.customer || '-'}（${d.pc || '-'}）：最后上线 ${String(d.last_seen || '').slice(0, 16).replace('T', ' ')} UTC${d.worst === 'bad' ? '，上次状态：危险' : d.worst === 'warn' ? '，上次状态：注意' : ''}`)]
+    : first
     ? [`${customer || '-'}（${pc}）的电脑已经连上 smartCheck 后台。`]
     : [`客户：${customer || '-'}`, `电脑：${pc}`, '',
       ...alerts.map(a => `• ${a.model}${(a.letters || []).length ? ' (' + a.letters.join(' ') + ')' : ''}：${(a.text || []).join('；')}`)];
@@ -171,15 +211,46 @@ async function dashboard(env) {
 
 const redirect = (to, cookie) => new Response(null, { status: 303, headers: { Location: to, ...(cookie ? { 'Set-Cookie': cookie } : {}) } });
 
+// S2: once a day (wrangler.toml cron, 01:00 UTC = 9 AM Malaysia): PCs that stopped reporting. A PC whose drives were
+// fine is listed after 3 days without a report; one that was "warn" / "bad" after 1 day. Each PC once, until it
+// reports again. Old rate-limit / login rows are cleared too.
+async function offlineCheck(env) {
+  const now = Date.now(), iso = ms => new Date(ms).toISOString();
+  const rows = (await env.DB.prepare(`SELECT id, customer, pc, last_seen, worst FROM devices
+      WHERE hidden=0 AND id NOT IN (SELECT device_id FROM offline_notices)
+        AND (last_seen < ?1 OR (worst IN ('warn','bad') AND last_seen < ?2)) ORDER BY last_seen`)
+    .bind(iso(now - OFFLINE_MS), iso(now - 86400e3)).all()).results || [];
+  if (rows.length) {
+    await notify(env, PUBLIC_URL, { offline: rows });
+    await env.DB.batch(rows.map(d => env.DB.prepare('INSERT OR IGNORE INTO offline_notices (device_id, at) VALUES (?, ?)').bind(d.id, iso(now))));
+  }
+  await env.DB.prepare('DELETE FROM rate WHERE exp < ?').bind(iso(now)).run();
+  await env.DB.prepare('DELETE FROM login_fail WHERE first < ? AND locked < ?').bind(now - 86400e3, now).run();
+  return rows.length;
+}
+
 export default {
-  async fetch(req, env) {
+  async scheduled(_event, env, ctx) { ctx.waitUntil(offlineCheck(env)); },
+  async fetch(req, env, ctx) {
     const url = new URL(req.url), p = url.pathname;
-    if (p === '/api/report' && req.method === 'POST') return report(req, env);
+    if (p === '/api/report' && req.method === 'POST') return report(req, env, ctx);
     if (p === '/api/health') return json({ ok: true });
     if (p === '/login' && req.method === 'POST') {
       const pw = String((await req.formData()).get('pw') || '');
       if (!env.DASH_PASSWORD) return loginPage('后台还没有设密码（DASH_PASSWORD）');
-      if (await sha256(pw) !== await sha256(env.DASH_PASSWORD)) { await new Promise(r => setTimeout(r, 1000)); return loginPage('密码不对'); }
+      // S1: 10 wrong passwords from one address within 15 minutes lock that address out for 15 minutes.
+      const ip = req.headers.get('cf-connecting-ip') || 'unknown', nowMs = Date.now();
+      const f = await env.DB.prepare('SELECT n, first, locked FROM login_fail WHERE ip=?').bind(ip).first();
+      if (f && f.locked > nowMs) return loginPage('密码错太多次，请 15 分钟后再试');
+      if (await sha256(pw) !== await sha256(env.DASH_PASSWORD)) {
+        const fresh = !f || nowMs - f.first > LIMIT.loginWindowMs;
+        const n = fresh ? 1 : f.n + 1;
+        await env.DB.prepare('INSERT INTO login_fail (ip, n, first, locked) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ip) DO UPDATE SET n=?2, first=?3, locked=?4')
+          .bind(ip, n, fresh ? nowMs : f.first, n >= LIMIT.loginFails ? nowMs + LIMIT.loginLockMs : 0).run();
+        await new Promise(r => setTimeout(r, 1000));
+        return loginPage(n >= LIMIT.loginFails ? '密码错太多次，请 15 分钟后再试' : '密码不对');
+      }
+      if (f) await env.DB.prepare('DELETE FROM login_fail WHERE ip=?').bind(ip).run();
       const exp = Date.now() + 30 * 86400e3;
       return redirect('/', `${COOKIE}=${exp}.${await sign(env, exp)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${30 * 86400}`);
     }
