@@ -9,3 +9,7 @@ workers_dev = true
 binding = "DB"
 database_name = "smartdisk-remote"
 database_id = "__D1_ID__"
+
+# S2: daily check for PCs that stopped reporting (01:00 UTC = 9 AM Malaysia).
+[triggers]
+crons = ["0 1 * * *"]

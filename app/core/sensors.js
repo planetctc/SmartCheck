@@ -1,11 +1,26 @@
 // Full sensors (CPU temperature, fans, voltages, power) through smartdisk-sensors.exe (LibreHardwareMonitorLib).
 // CPU and motherboard chips need the PawnIO driver; the shop installs it once from Settings / This PC
-// (downloaded from PawnIO's official GitHub release and checked for a valid Authenticode signature).
+// (downloaded from PawnIO's official GitHub release; S3: only that exact file, signed by PawnIO's author, is run).
 const { execFile } = require('child_process');
-const fs = require('fs'), os = require('os'), path = require('path');
+const crypto = require('crypto'), fs = require('fs'), os = require('os'), path = require('path');
 const { L } = require('../renderer/i18n');
+const secure = require('./secure');
 
 const PAWNIO_URL = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe';
+// S3: the PawnIO 2.2.0 installer as published (checked 2026-11-29). A changed file is refused, whoever signed it.
+const PAWNIO_SHA256 = '1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032';
+// ...and it must be signed by namazso (PawnIO's author): Subject of the signing certificate.
+const PAWNIO_SIGNER = ['CN=namazso.eu', 'O=namazso'];
+
+// S3: is this the expected installer? sha256 hex of the file, and "<status>|<subject>" from Get-AuthenticodeSignature.
+function checkPawnIO(sha256, sig) {
+  if (String(sha256 || '').toLowerCase() !== PAWNIO_SHA256) return 'hash';
+  const [status, subject = ''] = String(sig || '').trim().split('|');
+  if (status !== 'Valid') return `signature ${status || 'unknown'}`;
+  const parts = subject.split(',').map(x => x.trim());
+  if (!PAWNIO_SIGNER.every(p => parts.includes(p))) return 'signer';
+  return null;
+}
 
 const run = (file, args, opts = {}) => new Promise(resolve => {
   execFile(file, args, { windowsHide: true, timeout: 30000, maxBuffer: 8 * 1024 * 1024, ...opts }, (err, stdout, stderr) =>
@@ -18,21 +33,28 @@ async function pawnioInstalled() {
   return r.code === 0;
 }
 
-// Download, check the signature, install silently. Returns { ok, reboot } or { ok: false, error }.
-async function installPawnIO() {
+// Download, check the hash and the signer, install silently. Returns { ok, reboot } or { ok: false, error }.
+// tmpDir: an admin-only folder (S3), so no other program running as this user can swap the file before it runs.
+async function installPawnIO(tmpDir) {
   if (process.platform !== 'win32') return { ok: false, error: 'windows only' };
-  const file = path.join(os.tmpdir(), `PawnIO_setup_${Date.now()}.exe`);
+  const dir = tmpDir || os.tmpdir();
+  if (tmpDir) secure.adminOnlyDir(dir);
+  const file = path.join(dir, `PawnIO_setup_${Date.now()}.exe`);
   try {
     const res = await fetch(PAWNIO_URL, { redirect: 'follow' });
     if (!res.ok) return { ok: false, error: `download HTTP ${res.status}` };
-    fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (crypto.createHash('sha256').update(buf).digest('hex') !== PAWNIO_SHA256) return { ok: false, error: 'hash' };
+    fs.writeFileSync(file, buf);
+    // Read back what is on disk: it is the file that runs.
+    const onDisk = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
     const sig = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       `$s = Get-AuthenticodeSignature -LiteralPath '${file.replace(/'/g, "''")}'; "$($s.Status)|$($s.SignerCertificate.Subject)"`]);
-    const [status, subject] = sig.stdout.trim().split('|');
-    if (status !== 'Valid') return { ok: false, error: `signature ${status || 'unknown'}` };
+    const bad = checkPawnIO(onDisk, sig.stdout);
+    if (bad) return { ok: false, error: bad };
     const r = await run(file, ['-install', '-silent'], { timeout: 120000 });
     if (r.code !== 0 && r.code !== 3010) return { ok: false, error: `installer exit ${r.code}` };
-    return { ok: true, reboot: r.code === 3010, signer: subject };
+    return { ok: true, reboot: r.code === 3010, signer: String(sig.stdout).trim().split('|')[1] || '' };
   } catch (e) {
     return { ok: false, error: e.message };
   } finally { try { fs.unlinkSync(file); } catch {} }
@@ -80,4 +102,4 @@ async function read(exe) {
   } catch { return null; }
 }
 
-module.exports = { pawnioInstalled, installPawnIO, read, toSensors, PAWNIO_URL };
+module.exports = { pawnioInstalled, installPawnIO, checkPawnIO, read, toSensors, PAWNIO_URL, PAWNIO_SHA256 };
