@@ -18,8 +18,11 @@ const LIMIT = {
   devHour: 30,       // uploads per PC per hour (the monitor sends at most 4, plus the shop's "upload now")
   keyHour: 2000,     // uploads per licence key per hour (all its PCs together)
   newDay: 20,        // new PCs per licence key per day
-  notifyMs: 86400e3, // the same alert (PC + drive + kind) is emailed at most once a day; it is still listed on the page
+  notifyMs: 86400e3, // the same "missing" / "hot" alert (PC + drive + kind) is emailed at most once a day; all are listed on the page
+  mailKeyHour: 20,   // T2: emails per licence key per hour (alerts and "connected" together); then one "too many" email
+  mailNewPc: 3,      // T2: emails from a PC in its first hour
   loginFails: 10, loginWindowMs: 15 * 60e3, loginLockMs: 15 * 60e3,
+  loginFailsAllHour: 100,   // T3: wrong passwords from all addresses together per hour (IPv6 addresses are cheap)
 };
 const COOKIE = 'sdr';
 
@@ -72,7 +75,7 @@ async function report(req, env, ctx) {
   if (await hit(env, 'key:' + keyId, 3600e3) > LIMIT.keyHour || await hit(env, 'dev:' + id, 3600e3) > LIMIT.devHour)
     return json({ ok: false, error: 'rate' }, 429);
   const sh = await sha256(secret);
-  const old = await env.DB.prepare('SELECT secret, customer, disks, worst FROM devices WHERE id=?').bind(id).first();
+  const old = await env.DB.prepare('SELECT secret, customer, disks, worst, first_seen FROM devices WHERE id=?').bind(id).first();
   if (old && old.secret !== sh) return json({ ok: false, error: 'device' }, 403);
   if (!old && await hit(env, 'new:' + keyId, 86400e3) > LIMIT.newDay) return json({ ok: false, error: 'rate' }, 429);
 
@@ -111,9 +114,12 @@ async function report(req, env, ctx) {
   if (alerts.length) await env.DB.prepare('DELETE FROM alert_ids WHERE at < ?').bind(new Date(Date.now() - 90 * 864e5).toISOString()).run();
   // S2: it is back online.
   await env.DB.prepare('DELETE FROM offline_notices WHERE device_id=?').bind(id).run();
-  // S1: email each alert (PC + drive + kind) at most once a day; all of them are still listed on the page.
+  // S1 / T1: the PC only sends a "health" alert when a drive got worse, so every one is news and is emailed (a drive that
+  // goes from 1 to 500 bad sectors the same afternoon must not be left to the page). "missing" / "hot" (the same state
+  // seen again) are emailed at most once a day per drive. All of them are listed on the page. T2 limits the total.
   const mail = [];
   for (const a of alerts) {
+    if (str(a.kind, 20) === 'health') { mail.push(a); continue; }
     const since = new Date(Date.now() - LIMIT.notifyMs).toISOString();
     const r = await env.DB.prepare(`INSERT INTO notified (device_id, serial, kind, at) VALUES (?, ?, ?, ?)
         ON CONFLICT(device_id, serial, kind) DO UPDATE SET at = excluded.at WHERE notified.at < ?`)
@@ -122,22 +128,40 @@ async function report(req, env, ctx) {
   }
   // S1: the email / Telegram calls run after the answer, so the PC does not wait for them.
   const origin = new URL(req.url).origin;
-  if (mail.length) ctx.waitUntil(notify(env, origin, { customer: customer || old?.customer, pc: str(b.pc?.name, 80), alerts: mail }));
-  else if (!old) ctx.waitUntil(notify(env, origin, { customer, pc: str(b.pc?.name, 80), alerts: [], first: true }));
+  if (mail.length || !old) {
+    const budget = await mailBudget(env, keyId, id, !old || Date.now() - Date.parse(old.first_seen || 0) < 3600e3);
+    const who = { customer: customer || old?.customer, pc: str(b.pc?.name, 80) };
+    if (budget === 'send') ctx.waitUntil(notify(env, origin, mail.length ? { ...who, alerts: mail } : { ...who, alerts: [], first: true }));
+    else if (budget === 'last') ctx.waitUntil(notify(env, origin, { ...who, alerts: [], tooMany: true }));
+  }
   return json({ ok: true });
 }
 
+// T2: a copied licence key could register 20 fake PCs a day and send 30 uploads an hour from each, every one with a new
+// alert: 600 emails an hour, and Resend's free 100 a day would be gone before a real failing drive. So: at most 20
+// emails an hour per key and 3 from a PC in its first hour. The first email over the limit becomes one "too many
+// alerts, see the page" email; then nothing until the next hour. Everything is still stored and listed on the page.
+async function mailBudget(env, keyId, deviceId, newPc) {
+  if (newPc && await hit(env, 'mailpc:' + deviceId, 3600e3) > LIMIT.mailNewPc) return 'none';
+  const n = await hit(env, 'mail:' + keyId, 3600e3);
+  return n <= LIMIT.mailKeyHour ? 'send' : n === LIMIT.mailKeyHour + 1 ? 'last' : 'none';
+}
+
 // Alerts go by email (Resend, free tier: sign up with the shop mailbox, no domain setup needed) and/or Telegram.
-async function notify(env, origin, { customer, pc, alerts, first, offline }) {
-  const subject = offline ? `⚠️ smartCheck：${offline.length} 台客户电脑没有上线`
+async function notify(env, origin, { customer, pc, alerts, first, offline, tooMany }) {
+  const subject = tooMany ? '⚠️ smartCheck：这一小时提醒太多，请看后台'
+    : offline ? `⚠️ smartCheck：${offline.length} 台客户电脑没有上线`
     : first ? `smartCheck：${customer || pc} 已连上后台` : `⚠️ smartCheck 硬盘提醒：${customer || '-'}（${pc}）`;
-  const lines = offline
+  const lines = tooMany
+    ? [`这一小时同一个授权码发来的提醒太多了（最后一封来自 ${customer || '-'}（${pc}）），这一小时不再发邮件，下一小时恢复。`,
+      '所有提醒照样存在后台网页上，请打开后台查看。如果不是客户电脑真的出问题，可能是授权码被别人拿去用了。']
+    : offline
     ? ['下面这些电脑很久没有上传了（可能硬盘坏到开不了机，也可能只是关机、没网或卸载了）。建议联系客户：', '',
       ...offline.map(d => `• ${d.customer || '-'}（${d.pc || '-'}）：最后上线 ${String(d.last_seen || '').slice(0, 16).replace('T', ' ')} UTC${d.worst === 'bad' ? '，上次状态：危险' : d.worst === 'warn' ? '，上次状态：注意' : ''}`)]
     : first
     ? [`${customer || '-'}（${pc}）的电脑已经连上 smartCheck 后台。`]
     : [`客户：${customer || '-'}`, `电脑：${pc}`, '',
-      ...alerts.map(a => `• ${a.model}${(a.letters || []).length ? ' (' + a.letters.join(' ') + ')' : ''}：${(a.text || []).join('；')}`)];
+      ...alerts.map(a => `• ${a.severity === 'bad' ? '【危险】' : ''}${a.model}${(a.letters || []).length ? ' (' + a.letters.join(' ') + ')' : ''}：${(a.text || []).join('；')}`)];
   lines.push('', `后台：${origin}`);
   const text = lines.join('\n'), jobs = [];
   if (env.RESEND_KEY) jobs.push(fetch('https://api.resend.com/emails', {
@@ -238,19 +262,25 @@ export default {
     if (p === '/login' && req.method === 'POST') {
       const pw = String((await req.formData()).get('pw') || '');
       if (!env.DASH_PASSWORD) return loginPage('后台还没有设密码（DASH_PASSWORD）');
-      // S1: 10 wrong passwords from one address within 15 minutes lock that address out for 15 minutes.
-      const ip = req.headers.get('cf-connecting-ip') || 'unknown', nowMs = Date.now();
-      const f = await env.DB.prepare('SELECT n, first, locked FROM login_fail WHERE ip=?').bind(ip).first();
-      if (f && f.locked > nowMs) return loginPage('密码错太多次，请 15 分钟后再试');
+      // S1: 10 tries from one address within 15 minutes lock that address out for 15 minutes.
+      // T3: the try is counted in one atomic statement BEFORE the password is compared, so 40 tries sent at the same
+      // time count as 40 (reading the count first and writing n+1 afterwards let them all see the same old count).
+      const ip = req.headers.get('cf-connecting-ip') || 'unknown', nowMs = Date.now(), LOCKED = '密码错太多次，请 15 分钟后再试';
+      const f = await env.DB.prepare(`INSERT INTO login_fail (ip, n, first, locked) VALUES (?1, 1, ?2, 0)
+          ON CONFLICT(ip) DO UPDATE SET n = CASE WHEN first < ?3 THEN 1 ELSE n + 1 END, first = CASE WHEN first < ?3 THEN ?2 ELSE first END
+          RETURNING n, locked`).bind(ip, nowMs, nowMs - LIMIT.loginWindowMs).first();
+      if (f.locked > nowMs || f.n > LIMIT.loginFails) return loginPage(LOCKED);
+      // T3: and at most 100 wrong passwords an hour from all addresses together.
+      const allKey = `loginfail:${Math.floor(nowMs / 3600e3)}`;
+      if (((await env.DB.prepare('SELECT n FROM rate WHERE k=?').bind(allKey).first())?.n || 0) >= LIMIT.loginFailsAllHour)
+        return loginPage('后台暂时锁住了（错误密码太多），请一小时后再试');
       if (await sha256(pw) !== await sha256(env.DASH_PASSWORD)) {
-        const fresh = !f || nowMs - f.first > LIMIT.loginWindowMs;
-        const n = fresh ? 1 : f.n + 1;
-        await env.DB.prepare('INSERT INTO login_fail (ip, n, first, locked) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(ip) DO UPDATE SET n=?2, first=?3, locked=?4')
-          .bind(ip, n, fresh ? nowMs : f.first, n >= LIMIT.loginFails ? nowMs + LIMIT.loginLockMs : 0).run();
+        await hit(env, 'loginfail', 3600e3);
+        if (f.n >= LIMIT.loginFails) await env.DB.prepare('UPDATE login_fail SET locked=? WHERE ip=?').bind(nowMs + LIMIT.loginLockMs, ip).run();
         await new Promise(r => setTimeout(r, 1000));
-        return loginPage(n >= LIMIT.loginFails ? '密码错太多次，请 15 分钟后再试' : '密码不对');
+        return loginPage(f.n >= LIMIT.loginFails ? LOCKED : '密码不对');
       }
-      if (f) await env.DB.prepare('DELETE FROM login_fail WHERE ip=?').bind(ip).run();
+      await env.DB.prepare('DELETE FROM login_fail WHERE ip=?').bind(ip).run();
       const exp = Date.now() + 30 * 86400e3;
       return redirect('/', `${COOKIE}=${exp}.${await sign(env, exp)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${30 * 86400}`);
     }

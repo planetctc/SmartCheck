@@ -137,19 +137,55 @@ test('S1: at most 20 new PCs a day per key', { skip }, async () => {
   assert.equal((await w.fetch(reportReq({ key: k, device: dev(3), disks: [] }), env, ctx())).status, 200);   // known PCs still report
 });
 
-test('S1: the same alert is emailed once a day, but every one is listed; the email waits until after the answer', { skip }, async () => {
+test('S1 / T1: every "health" alert is emailed (each one means the drive got worse); "missing" at most once a day', { skip }, async () => {
   const { w, key } = await loadWithTestKey(), DB = fakeD1(), env = { DB, RESEND_KEY: 'k' }, k = key({});
   const sent = [];
   const realFetch = global.fetch;
   global.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); return new Response('{}'); };
   try {
-    const c0 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [] }), env, c0); await Promise.all(c0.jobs);   // "connected" email
-    const c1 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts: [alertOf('a1')] }), env, c1);
-    assert.equal(c1.jobs.length, 1);
-    await Promise.all(c1.jobs);
-    const c2 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts: [alertOf('a2')] }), env, c2); await Promise.all(c2.jobs);
-    const c3 = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts: [alertOf('a3', 'missing')] }), env, c3); await Promise.all(c3.jobs);
-    assert.equal(sent.length, 3);   // connected, first health alert, the "missing" alert (another kind)
-    assert.equal(DB.db.prepare('SELECT COUNT(*) c FROM events').get().c, 3);
+    const send = async (alerts) => { const c = ctx(); await w.fetch(reportReq({ key: k, device: dev(1), disks: [], alerts }), env, c); await Promise.all(c.jobs); return c; };
+    await send([]);   // "connected" email
+    DB.db.prepare("UPDATE devices SET first_seen = ?").run(new Date(Date.now() - 2 * 3600e3).toISOString());   // past its first hour (T2)
+    const c1 = await send([alertOf('a1')]);
+    assert.equal(c1.jobs.length, 1, 'the email is sent after the answer');
+    await send([{ ...alertOf('a2'), severity: 'bad', text: ['硬盘状态变差：危险', '重映射扇区：1 → 500'] }]);
+    await send([alertOf('m1', 'missing')]);
+    await send([alertOf('m2', 'missing')]);   // the same drive still missing: listed, not emailed again today
+    assert.equal(sent.length, 4);   // connected, both health alerts, the first "missing"
+    assert.match(sent[2].text, /【危险】/);
+    assert.equal(DB.db.prepare('SELECT COUNT(*) c FROM events').get().c, 4);
   } finally { global.fetch = realFetch; }
+});
+
+test('T2: a copied key cannot flood the mailbox: 20 emails an hour per key, then one "too many", 3 from a new PC', { skip }, async () => {
+  const { w, key } = await loadWithTestKey(), DB = fakeD1(), env = { DB, RESEND_KEY: 'k' }, k = key({});
+  const sent = [];
+  const realFetch = global.fetch;
+  global.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); return new Response('{}'); };
+  try {
+    const send = async (d, i) => { const c = ctx(); await w.fetch(reportReq({ key: k, device: dev(d), disks: [], alerts: [alertOf(`x${d}-${i}`)] }), env, c); await Promise.all(c.jobs); };
+    for (let i = 0; i < 10; i++) await send(1, i);
+    assert.equal(sent.length, 3, 'a PC in its first hour: 3 emails');
+    for (let d = 2; d < 20; d++) for (let i = 0; i < 5; i++) await send(d, i);
+    assert.equal(sent.length, 21);
+    assert.match(sent[20].subject, /提醒太多/);
+    assert.equal(sent.filter(m => /提醒太多/.test(m.subject)).length, 1);
+    assert.equal(DB.db.prepare('SELECT COUNT(*) c FROM events').get().c, 10 + 18 * 5, 'every alert is still listed');
+  } finally { global.fetch = realFetch; }
+});
+
+test('T3: 40 wrong passwords at the same time count as 40 and lock the address; 100 an hour lock the page', { skip }, async () => {
+  const w = await load(), DB = fakeD1(), env = { DB, DASH_PASSWORD: 'right' };
+  const realTimeout = global.setTimeout;
+  global.setTimeout = (fn) => realTimeout(fn, 0);
+  try {
+    await Promise.all(Array.from({ length: 40 }, () => w.fetch(login('wrong', '9.9.9.9'), env, ctx())));
+    const row = DB.db.prepare('SELECT n, locked FROM login_fail WHERE ip=?').get('9.9.9.9');
+    assert.equal(row.n, 40);
+    assert.ok(row.locked > Date.now());
+    assert.match(await (await w.fetch(login('right', '9.9.9.9'), env, ctx())).text(), /15 分钟/);
+    // Many addresses (IPv6): 100 wrong passwords an hour in total, then nobody gets in for the rest of the hour.
+    for (let i = 0; i < 100; i++) await w.fetch(login('wrong', `10.0.${i >> 8}.${i & 255}`), env, ctx());
+    assert.match(await (await w.fetch(login('right', '5.5.5.5'), env, ctx())).text(), /一小时/);
+  } finally { global.setTimeout = realTimeout; }
 });
