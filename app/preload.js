@@ -7,7 +7,7 @@ contextBridge.exposeInMainWorld('smartdisk', {
   saveSettings: (v) => ipcRenderer.invoke('settings:save', v),
   makeReport: (form) => ipcRenderer.invoke('report:make', form),
   checkUpdate: () => ipcRenderer.invoke('update:check'),
-  startTask: (kind, disk, letter) => ipcRenderer.invoke('task:start', { kind, disk, letter }),
+  startTask: (kind, disk, letter, extra) => ipcRenderer.invoke('task:start', { ...(extra || {}), kind, disk, letter }),
   cancelTask: () => ipcRenderer.invoke('task:cancel'),
   selfTest: (disk, what) => ipcRenderer.invoke('selftest', { disk, what }),
   taskResults: () => ipcRenderer.invoke('task:results'),

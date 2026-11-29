@@ -9,7 +9,8 @@
 //        smartdisk-helper.exe --pretty   -> same, indented
 //        smartdisk-helper.exe bench X [MiB] / scan N  -> see disktests.cpp
 //        smartdisk-helper.exe selftest N short|long|abort|status -> see selftest.cpp
-//        smartdisk-helper.exe capacity X / erase N ERASE-N [auto|zero|nvme] -> see disktools.cpp
+//        smartdisk-helper.exe capacity X / erase N <serial> <sizeBytes> [auto|zero|nvme] [allowboot] -> see disktools.cpp
+// Each disk also gets "protected" (never erase / fill it, with "protectReasons") and "bootPart": see protect.cpp.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -35,6 +36,8 @@ DEFINE_DEVPROPKEY(SD_PciMaxLinkWidth,     0x3ab22e31, 0x8264, 0x4b4e, 0x9a, 0xf5
 #include <vector>
 #include <sstream>
 #include <memory>
+#include <map>
+#include "protect.h"
 
 // ---------- tiny JSON writer ----------
 static std::string jsonEscape(const std::string& s) {
@@ -90,6 +93,9 @@ struct Disk {
     // NVMe Host Memory Buffer (Identify Controller HMPRE/HMMIN, 4 KiB units). >0 = DRAM-less drive using HMB.
     bool hasIdentify = false;
     uint32_t hmbPref = 0, hmbMin = 0;
+    // D2: holds part of the Windows / boot / page-file / smartCheck volume (never erase or fill it).
+    std::vector<std::string> protectReasons;
+    bool bootPart = false;
 };
 
 // ---------- helpers ----------
@@ -532,6 +538,9 @@ static void writeDisk(std::ostringstream& o, const Disk& d, const char* ind) {
     o << ",\"letters\":[";
     for (size_t i = 0; i < d.letters.size(); ++i) o << (i ? "," : "") << "\"" << d.letters[i] << "\"";
     o << "]";
+    o << ",\"protected\":" << (d.protectReasons.empty() ? "false" : "true");
+    if (!d.protectReasons.empty()) o << ",\"protectReasons\":" << reasonsJson(d.protectReasons);
+    if (d.bootPart) o << ",\"bootPart\":true";
     o << ",\"rpm\":" << d.rpm;
     if (!d.bridge.empty()) o << ",\"bridge\":\"" << d.bridge << "\"";
     if (d.usbVid) { char ids[32]; sprintf_s(ids, "%04X:%04X", d.usbVid, d.usbPid); o << ",\"usbId\":\"" << ids << "\""; }
@@ -564,6 +573,23 @@ static void writeDisk(std::ostringstream& o, const Disk& d, const char* ind) {
     if (d.hasIdentify)
         o << ",\"hmb\":{\"prefKiB\":" << (uint64_t)d.hmbPref * 4 << ",\"minKiB\":" << (uint64_t)d.hmbMin * 4 << "}";
     o << "}";
+}
+
+// Same serial / model / size as the main scan prints, so erase / scan / self-test can check they still have the
+// disk the technician picked (PhysicalDriveN numbers change when a USB drive is plugged in or removed). D1
+bool readDiskIdentity(int idx, std::string& serial, std::string& model, uint64_t& sizeBytes) {
+    wchar_t path[64]; swprintf_s(path, L"\\\\.\\PhysicalDrive%d", idx);
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    Disk d; d.index = idx;
+    STORAGE_BUS_TYPE bus;
+    queryDescriptor(h, d, bus);
+    querySize(h, d);
+    if (d.bus == "nvme") readNvmeIdentify(h, d);
+    else if (d.bus == "usb") readUsb(h, d);   // the serial behind a USB bridge comes from the drive itself
+    CloseHandle(h);
+    serial = d.serial; model = d.model; sizeBytes = d.sizeBytes;
+    return true;
 }
 
 int runBench(int argc, char** argv);   // disktests.cpp
@@ -607,6 +633,15 @@ int main(int argc, char** argv) {
 
     assignLetters(disks);
     assignPcieLinks(disks);
+    {
+        auto prot = diskProtection();
+        auto all = prot.find(-1);
+        for (auto& d : disks) {
+            auto it = prot.find(d.index);
+            if (it != prot.end()) { d.protectReasons = it->second.reasons; d.bootPart = it->second.bootPart; }
+            if (all != prot.end() && !all->second.reasons.empty()) d.protectReasons.push_back("unknown");
+        }
+    }
 
     std::ostringstream o;
     const char* nl = pretty ? "\n" : "";

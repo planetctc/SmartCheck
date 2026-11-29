@@ -20,11 +20,11 @@ function mockTask(kind, disk, onEvent, onEnd) {
     later(150, step);
   } else if (kind === 'erase') {
     onEvent({ type: 'start', size: disk.sizeBytes, nvme: disk.bus === 'nvme' });
-    if (disk.bus === 'nvme') { onEvent({ type: 'phase', name: 'nvme' }); later(1500, () => { onEvent({ type: 'done', method: 'nvme', seconds: 2 }); onEnd('done'); }); }
+    if (disk.bus === 'nvme') { onEvent({ type: 'phase', name: 'nvme' }); later(1500, () => { onEvent({ type: 'done', method: 'nvme', seconds: 2, errors: 0, verified: 256, verifyBad: 0, complete: true }); onEnd('done'); }); }
     else {
       onEvent({ type: 'phase', name: 'zero' });
       let pct = 0;
-      const step = () => { pct += 4; onEvent({ type: 'progress', pct, done: disk.sizeBytes * pct / 100, mbps: 180, elapsed: pct * 3, errors: 0 }); if (pct < 100) later(120, step); else { onEvent({ type: 'done', method: 'zero', seconds: 300, errors: 0 }); onEnd('done'); } };
+      const step = () => { pct += 4; onEvent({ type: 'progress', pct, done: disk.sizeBytes * pct / 100, mbps: 180, elapsed: pct * 3, errors: 0 }); if (pct < 100) later(120, step); else { onEvent({ type: 'done', method: 'zero', seconds: 300, errors: 0, verified: 256, verifyBad: 0, complete: true }); onEnd('done'); } };
       later(120, step);
     }
   } else if (kind === 'bench') {

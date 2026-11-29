@@ -2,7 +2,9 @@
 // Both stream one JSON object per line on stdout so the app can show progress; the app cancels by killing the process.
 //
 //   smartdisk-helper.exe bench <letter> [sizeMiB]   -> sequential / random read+write speed, using a temp file on that volume
-//   smartdisk-helper.exe scan <diskIndex>           -> reads every sector of \\.\PhysicalDriveN (never writes)
+//   smartdisk-helper.exe scan <diskIndex> [<serial | model:<model>> <sizeBytes>]
+//       -> reads every sector of \\.\PhysicalDriveN (never writes). With serial + size it first checks the disk is still
+//          the one picked in the app (code "changed"), so bad sectors are never recorded under another disk (D1).
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -14,6 +16,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "protect.h"
 
 static void emit(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -164,6 +167,11 @@ int runBench(int argc, char** argv) {
 int runScan(int argc, char** argv) {
     if (argc < 3) { emit("{\"type\":\"error\",\"message\":\"usage: scan <diskIndex>\"}"); return 1; }
     int idx = atoi(argv[2]);
+    std::string why;
+    if (argc >= 5 && !identityMatches(idx, argv[3], argv[4], why)) {
+        emit("{\"type\":\"error\",\"code\":\"changed\",\"message\":\"disk %d is not the selected disk any more (%s)\"}", idx, why.c_str());
+        return 1;
+    }
     wchar_t path[64]; swprintf_s(path, L"\\\\.\\PhysicalDrive%d", idx);
     // GENERIC_READ only: the scan never writes to the disk.
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);

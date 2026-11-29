@@ -6,7 +6,7 @@ const { execFile, spawn } = require('child_process');
 const { mockTask } = require('./core/mocktask');
 const diskspd = require('./core/diskspd');
 const { evaluate } = require('./core/health');
-const { checkUpdate, checkUpdateSilent } = require('./core/updater');
+const { checkUpdate, checkUpdateSilent, setBusyCheck } = require('./core/updater');
 const monitor = require('./core/monitor');
 const history = require('./core/history');
 const license = require('./core/license');
@@ -23,6 +23,7 @@ const burnin = require('./core/burnin');
 const memtest = require('./core/memtest');
 const battery = require('./core/battery');
 const sensors = require('./core/sensors');
+const disksafe = require('./core/disksafe');
 
 let win = null;
 let lastScan = null;
@@ -59,13 +60,25 @@ async function scanDisks() {
   return disks;
 }
 
+// D4: a crash, freeze or power cut during a fake-capacity check or a benchmark leaves its test files behind
+// (hundreds of GB for the capacity check). Remove them whenever the disks are read and no task is running.
+function cleanLeftovers(disks) {
+  if (task) return;
+  for (const f of disksafe.leftoverPaths((disks || []).flatMap(d => d.letters || []))) {
+    try { if (fs.existsSync(f.path)) fs.rmSync(f.path, { recursive: f.dir, force: true }); } catch {}
+  }
+}
+
 function scanDisksOnly() {
   return new Promise((resolve) => {
     const exe = helperPath();
     const useMock = process.env.SMARTDISK_MOCK === '1' || process.platform !== 'win32' || !fs.existsSync(exe);
     const finish = (raw) => {
       const sysL = String(process.env.SystemDrive || 'C:').slice(0, 1).toUpperCase();
-      raw.disks = raw.disks.map(d => ({ ...d, isSystem: (d.letters || []).some(x => x.toUpperCase().startsWith(sysL)), summary: evaluate(d) }));
+      // isSystem: the Windows drive letter is on it (labels in the UI). protected: never erase / fill it (D2, from the
+      // helper: Windows, boot partition, page file or smartCheck on the disk; old data falls back to the letter rule).
+      raw.disks = raw.disks.map(d => ({ ...d, isSystem: (d.letters || []).some(x => x.toUpperCase().startsWith(sysL)), protected: disksafe.isProtected(d, sysL), summary: evaluate(d) }));
+      if (!useMock) cleanLeftovers(raw.disks);
       raw.scannedAt = new Date().toISOString();
       raw.mock = useMock;
       raw.computer = { name: os.hostname(), os: (os.version ? os.version() : os.type()) + ' ' + os.release() };
@@ -89,19 +102,35 @@ const testResults = {};   // serial -> { bench, scan }
 
 function diskKey(d) { return d.serial || `${d.model}#${d.index}`; }
 
-function startTask(kind, diskIndex, letter) {
+// wanted = the disk as the technician sees it on screen: { index, serial, model, sizeBytes }.
+// D1: erase / scan / capacity first read the disk list again and only go ahead when the disk at that number is still
+// the same disk (Windows renumbers disks when a USB drive is plugged in or removed). The helper checks again itself.
+async function startTask(kind, wanted, letter, opts = {}) {
   if (task) return { ok: false, error: 'busy' };
   if (burn || mem) return { ok: false, error: L('请先等烤机或内存测试完成。', 'Wait for the burn-in or memory test to finish first.') };   // burn-in or memory test running: results would be wrong
-  const disk = lastScan?.disks?.find(d => d.index === diskIndex);
-  if (!disk) return { ok: false, error: 'nodisk' };
+  const shown = lastScan?.disks?.find(d => d.index === wanted.index);
+  if (!shown) return { ok: false, error: 'nodisk' };
+  // Old callers without serial / size: compare with the list on screen.
+  if (wanted.sizeBytes == null) wanted = { index: shown.index, serial: shown.serial, model: shown.model, sizeBytes: shown.sizeBytes };
+  let disk = shown;
+  if (kind !== 'bench') {
+    const placeholder = { starting: true, kind, cancel: () => { placeholder.called = true; } };
+    task = placeholder;
+    let fresh;
+    try { fresh = await scanDisksOnly(); } finally { if (task === placeholder) task = null; }
+    if (placeholder.called) return { ok: false, error: 'canceled' };
+    if (task) return { ok: false, error: 'busy' };
+    if (fresh.error && !fresh.disks?.length) return { ok: false, error: 'changed' };
+    const c = disksafe.checkTask(kind, wanted, fresh.disks, letter);
+    if (!c.ok) return { ok: false, error: c.error, reasons: c.reasons };
+    disk = c.disk;
+  } else {
+    const c = disksafe.checkTask(kind, wanted, lastScan.disks, letter);
+    if (!c.ok) return { ok: false, error: c.error };
+  }
   const key = diskKey(disk);
   const L1 = String(letter || '').slice(0, 1).toUpperCase();
-  if (kind === 'erase') {
-    const sys = String(process.env.SystemDrive || 'C:').slice(0, 1).toUpperCase();
-    if ((disk.letters || []).some(x => x.startsWith(sys))) return { ok: false, error: 'system' };
-  }
-  const args = kind === 'bench' ? ['bench', L1, '1024'] : kind === 'capacity' ? ['capacity', L1]
-    : kind === 'erase' ? ['erase', String(diskIndex), `ERASE-${diskIndex}`, 'auto'] : ['scan', String(diskIndex)];
+  const args = kind === 'bench' ? ['bench', L1, '1024'] : disksafe.helperArgs(kind, disk, { letter: L1, allowBoot: !!opts.allowBoot });
   const send = (ev) => { if (win && !win.isDestroyed()) win.webContents.send('task:event', { kind, key, ...ev }); };
   const acc = kind === 'bench' ? { letter, results: {}, startedAt: new Date().toISOString() } : { letter: L1, startedAt: new Date().toISOString() };
 
@@ -113,7 +142,7 @@ function startTask(kind, diskIndex, letter) {
       if (ev.type === 'phase') acc.phase = ev.name;
       if (ev.type === 'progress') Object.assign(acc, { phase: ev.phase || acc.phase, pct: ev.pct, done: ev.done, mbps: ev.mbps, bad: ev.bad, errors: ev.errors });
       if (ev.type === 'done') Object.assign(acc, ev, { type: undefined, pct: 100 });
-      if (ev.type === 'error') acc.code = ev.code;
+      if (ev.type === 'error') Object.assign(acc, { code: ev.code, reasons: ev.reasons, ...(ev.pct != null ? { pct: ev.pct, done: ev.done, errors: ev.errors } : {}) });
     } else {
       if (ev.type === 'start') { acc.size = ev.size; acc.cells = new Array(ev.cells).fill(-1); }
       if (ev.type === 'progress') {
@@ -122,33 +151,35 @@ function startTask(kind, diskIndex, letter) {
       }
       if (ev.type === 'done') Object.assign(acc, { pct: 100, bad: ev.bad, slow: ev.slow, verySlow: ev.verySlow, seconds: ev.seconds, badLbas: ev.badLbas });
     }
-    if (ev.type === 'error') acc.error = ev.message;
+    if (ev.type === 'error') { acc.error = ev.message; if (ev.code) acc.code = ev.code; }
     send(ev);
   };
 
   const finish = (status) => {
     if (!task) return;
     task = null;
-    acc.status = status;   // done | canceled | error
+    acc.status = disksafe.finalStatus(kind, status, acc);   // done | canceled | error (erase: error when not complete, D3)
+    if (kind === 'erase' && acc.status === 'error' && status === 'done') acc.incomplete = true;
     acc.finishedAt = new Date().toISOString();
     // A killed capacity check leaves its test files behind: remove them.
     if (kind === 'capacity' && status !== 'done' && L1) { try { fs.rmSync(`${L1}:\\smartCheck-capacity-test`, { recursive: true, force: true }); } catch {} }
-    if (status === 'done' || (kind === 'scan' && acc.pct > 0)) testResults[key] = { ...testResults[key], [kind]: acc };
-    send({ type: 'end', status, result: acc });
+    // Keep failed / stopped erases too, so a half-erased disk is never shown as fine after the window is reopened (D5).
+    if (status === 'done' || (kind === 'scan' && acc.pct > 0) || kind === 'erase') testResults[key] = { ...testResults[key], [kind]: acc };
+    send({ type: 'end', status: acc.status, result: acc });
   };
 
   const exe = helperPath();
   const useMock = lastScan.mock || !fs.existsSync(exe);
   if (useMock) {
     const stop = mockTask(kind, disk, onEvent, (st) => finish(st));
-    task = { cancel: () => { stop(); finish('canceled'); } };
+    task = { kind, acc, cancel: () => { stop(); finish('canceled'); } };
     return { ok: true, key };
   }
   // Benchmark: DiskSpd (same engine as CrystalDiskMark) when it is bundled, else the helper's own benchmark.
   const dspd = diskspdPath();
   if (kind === 'bench' && fs.existsSync(dspd)) {
     const run = diskspd.runBench({ exe: dspd, letter, logFile: path.join(process.env.ProgramData || app.getPath('userData'), 'smartDisk', 'bench-log.txt'), onEvent, onEnd: (st) => finish(st) });
-    task = { cancel: () => run.cancel() };
+    task = { kind, acc, cancel: () => run.cancel() };
     return { ok: true, key };
   }
   const child = spawn(exe, args, { windowsHide: true });
@@ -164,7 +195,7 @@ function startTask(kind, diskIndex, letter) {
   });
   child.on('close', (code) => finish(canceled ? 'canceled' : failed || code ? 'error' : 'done'));
   child.on('error', (e) => { onEvent({ type: 'error', message: String(e) }); finish('error'); });
-  task = { cancel: () => { canceled = true; child.kill(); } };
+  task = { kind, acc, cancel: () => { canceled = true; child.kill(); } };
   return { ok: true, key };
 }
 
@@ -195,7 +226,13 @@ async function selfTest(diskIndex, what) {
     if (st.last) testResults[key] = { ...testResults[key], selftest: st.last };
     return st;
   }
-  const r = await runHelperJson(['selftest', String(diskIndex), what]);
+  // D1: starting a test re-reads the disk list first; every call also lets the helper check it is the same disk.
+  if (what !== 'status') {
+    const fresh = await scanDisksOnly();
+    const c = disksafe.checkTask('selftest', disk, fresh.disks, null);
+    if (!c.ok) return { ok: false, error: c.error };
+  }
+  const r = await runHelperJson(disksafe.helperArgs('selftest', disk, { what }));
   if (r.ok && r.started && what !== 'abort') selfTestStarted[key] = what;
   if (r.ok && what === 'status' && r.last && !r.running && selfTestStarted[key]) testResults[key] = { ...testResults[key], selftest: r.last };
   return r;
@@ -314,6 +351,8 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  // D5: closing the window used to kill a running erase on the spot (half-erased disk, or an NVMe format cut off).
+  win.on('close', (e) => { if (!confirmStopTask(win)) e.preventDefault(); });
   win.on('closed', () => {
     win = null;
     liveWanted = false; liveStop();
@@ -322,6 +361,29 @@ function createWindow() {
     if (mem) mem.stop();
   });
 }
+
+// D5: true = nothing important is running, or the technician chose to stop it (it is stopped here).
+function confirmStopTask(parent) {
+  const what = disksafe.closeAction(task);
+  if (what === 'ok') return true;
+  const box = (o) => (parent && !parent.isDestroyed() ? dialog.showMessageBoxSync(parent, o) : dialog.showMessageBoxSync(o));
+  if (what === 'block') {
+    box({ type: 'warning', buttons: [L('知道了', 'OK')], title: 'smartCheck',
+      message: L('NVMe 硬盘正在格式化，现在不能关闭。', 'The NVMe drive is being formatted. smartCheck cannot close now.'),
+      detail: L('中途停止可能让硬盘停在格式化未完成的状态。通常几秒到几分钟就好，请等完成再关闭。', 'Stopping halfway can leave the drive unusable until it is formatted again. It usually takes seconds to minutes; wait until it finishes.') });
+    return false;
+  }
+  const erase = task.kind === 'erase';
+  const r = box({ type: 'warning', buttons: [L('继续', 'Keep going'), L('停止并关闭', 'Stop and close')], defaultId: 0, cancelId: 0, title: 'smartCheck',
+    message: erase ? L('正在擦除硬盘，确定要停止吗？', 'A drive is being erased. Stop it?') : L('正在做容量检测，确定要停止吗？', 'A capacity check is running. Stop it?'),
+    detail: erase ? L(`已擦除 ${Math.floor(task.acc?.pct || 0)}%。现在停止，硬盘只擦了一部分，资料没有清干净。`, `${Math.floor(task.acc?.pct || 0)}% erased. If you stop now, the drive is only partly erased and data is still on it.`)
+      : L('停止后会删除已经写入的测试文件。', 'The test files written so far will be deleted.') });
+  if (r !== 1) return false;
+  if (task) { task.stopping = true; task.cancel(); }
+  return true;
+}
+// Anything running that an update restart or a quit would break (the updater waits for it).
+function isBusy() { return !!(task || burn || mem); }
 
 // ---- background monitor (tray) ----
 // Started at logon by a scheduled task ("smartDisk Monitor", runs elevated for any user) with --monitor.
@@ -626,7 +688,9 @@ function liveStart() {
 }
 ipcMain.handle('sensors:live', (_e, on) => { liveWanted = !!on; if (liveWanted) liveStart(); else liveStop(); return true; });
 ipcMain.handle('report:make', (_e, form) => makeReport(form || {}));
-ipcMain.handle('task:start', (_e, a) => startTask(['bench', 'capacity', 'erase'].includes(a?.kind) ? a.kind : 'scan', Number(a?.disk), a?.letter));
+ipcMain.handle('task:start', (_e, a) => startTask(['bench', 'capacity', 'erase'].includes(a?.kind) ? a.kind : 'scan',
+  { index: Number(a?.disk), serial: a?.serial == null ? undefined : String(a.serial), model: a?.model == null ? undefined : String(a.model), sizeBytes: a?.sizeBytes == null ? undefined : Number(a.sizeBytes) },
+  a?.letter, { allowBoot: a?.allowBoot === true }));
 ipcMain.handle('task:cancel', () => { if (task) task.cancel(); return true; });
 
 // ---- burn-in test (烤机) ----
@@ -837,6 +901,7 @@ if (!single) app.quit();
 // Opening smartCheck while the monitor runs just opens the window in the monitor process.
 app.on('second-instance', () => createWindow());
 
+setBusyCheck(() => isBusy());
 app.whenReady().then(() => {
   // Before the monitor branch: after a crash the logon task starts the tray first, and the window opens in that process.
   burnRecover();
@@ -851,8 +916,10 @@ app.whenReady().then(() => {
   // Look for a new version shortly after start (installed version only).
   setTimeout(() => { if (limits.featureOn(loadSettings(), 'autoupdate')) checkUpdate(win, false); }, 15000);
 });
+// D5: quitting from the tray (or the updater installing on quit) must not cut off an erase either.
+app.on('before-quit', (e) => { if (!confirmStopTask(win)) e.preventDefault(); });
 app.on('window-all-closed', () => {
-  if (task) task.cancel();
+  if (task && disksafe.closeAction(task) === 'ok') task.cancel();   // a running erase / capacity check was already asked about
   if (tray) return;   // the monitor keeps running in the tray
   // Installed copy: closing the window moves smartCheck to the tray right away instead of waiting for the next logon.
   if (app.isPackaged && process.platform === 'win32' && loadMonitor().enabled !== false) return startMonitor(true);

@@ -65,6 +65,10 @@
       <div id="eraseWhat" class="erase-what"></div>
       <div class="banner bad small" data-en="ALL data on this drive (every partition and file) will be destroyed and cannot be recovered. Use this only before selling or giving away the drive.">这块硬盘上的所有资料（全部分区和文件）都会被彻底清除，无法恢复。只在卖出或送出硬盘前使用。</div>
       <label class="chk"><input type="checkbox" name="backed"><span data-en="The customer's data is backed up or not needed">客户资料已经备份好，或者不需要了</span></label>
+      <div id="eraseBoot" hidden>
+        <div class="banner warn small" data-en="This drive has a boot partition (EFI). If a PC starts Windows from it, that PC will not start after the erase.">这块盘有开机分区（EFI），擦掉后用它开机的电脑可能开不了机。</div>
+        <label class="chk"><input type="checkbox" name="bootok"><span data-en="I checked: no PC needs this drive to start">我确认过，没有电脑要靠这块盘开机</span></label>
+      </div>
       <label><span id="eraseTypeLbl"></span><input name="serial" autocomplete="off" spellcheck="false"></label>
       <div class="row-btns">
         <button value="cancel" formnovalidate data-en="Cancel">取消</button>

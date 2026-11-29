@@ -1,12 +1,13 @@
 {
   "name": "smartdisk",
   "productName": "smartCheck",
-  "version": "0.19.5",
+  "version": "0.19.6",
   "description": "smartCheck - 电脑健康检测",
   "main": "app/main.js",
   "private": true,
   "scripts": {
     "start": "electron .",
+    "test": "node --test",
     "start:mock": "cross-env SMARTDISK_MOCK=1 electron .",
     "build:helper": "cmake -S helper -B helper/build -A x64 && cmake --build helper/build --config Release",
     "build:diskspd": "powershell -NoProfile -ExecutionPolicy Bypass -File helper/build-diskspd.ps1",
