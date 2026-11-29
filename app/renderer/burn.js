@@ -53,6 +53,8 @@ async function start() {
   const uwSeed = gl.getUniformLocation(pW, 'seed'), uvSeed = gl.getUniformLocation(pV, 'seed'), uvTx = gl.getUniformLocation(pV, 'tx');
 
   // How much VRAM to test: about 70% of the card's memory (Windows, the desktop and the burn-in itself need the rest).
+  // P4: WebGL goes through ANGLE / D3D11 and Windows (WDDM) may move textures to system memory when VRAM is tight, so
+  // this is "about 70% where possible", never "all VRAM tested"; the screen and the report say so.
   let cfg = {};
   try { cfg = (await api.config()) || {}; } catch {}
   const CH = 4096, CHMB = 256;   // one block: 4096 x 4096 RGBA32UI = 256 MB
@@ -118,7 +120,7 @@ async function start() {
       // Keep the GPU busy: more passes while it still keeps up, fewer if the window gets sluggish.
       if (st.fps >= 40) st.passes = Math.min(64, Math.ceil(st.passes * 1.3));
       else if (st.fps < 22 && st.passes > 1) st.passes = Math.max(1, Math.floor(st.passes * 0.8));
-      hud.textContent = `smartCheck GPU burn-in · ${st.fps} FPS · x${st.passes} · VRAM ${st.vramTestedMB} MB · round ${st.rounds} · errors ${st.errors}`;
+      hud.textContent = `smartCheck GPU burn-in · ${st.fps} FPS · x${st.passes} · VRAM ~70%: ${st.vramTestedMB} MB · round ${st.rounds} · errors ${st.errors}`;
     }
     if (now - lastReport > 2000) { lastReport = now; api.report(st); }
     requestAnimationFrame(loop);

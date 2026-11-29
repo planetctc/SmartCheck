@@ -62,6 +62,34 @@ jobs:
           $disks = @($out | Where-Object { $_ -match '"type":"disk"' })
           if ($disks.Count -eq 0) { throw 'no disk lines' }
           foreach ($d in $disks) { if ($d -notmatch '"protectReasons":\[[^\]]*"unknown"') { throw "disk not locked: $d" } }
+      # P3: the surface scan reads a 512 MB virtual disk end to end, as a hard disk (1 MiB, one at a time) and as an
+      # SSD (overlapped, 4 MiB, 4 in flight). Both must finish with no bad sectors and cover the whole disk.
+      - name: Surface scan reads a whole disk in both modes
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'helper/build/Release/smartdisk-helper.exe').Path
+          $vhd = Join-Path $env:RUNNER_TEMP 'scan.vhd'
+          "create vdisk file=`"$vhd`" maximum=512 type=fixed`nattach vdisk" | Set-Content "$env:RUNNER_TEMP\dp.txt"
+          diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Host
+          $n = (Get-DiskImage -ImagePath $vhd | Get-Disk).Number
+          Write-Host "virtual disk is PhysicalDrive$n"
+          try {
+            foreach ($mode in 'hdd', 'ssd') {
+              $env:SMARTCHECK_SCAN_MODE = $mode
+              $out = & $exe scan $n
+              $start = $out | Where-Object { $_ -match '"type":"start"' } | Select-Object -First 1
+              $done = $out | Where-Object { $_ -match '"type":"done"' } | Select-Object -First 1
+              $last = $out | Where-Object { $_ -match '"type":"progress"' } | Select-Object -Last 1
+              Write-Host "$mode : $start"; Write-Host "$mode : $last"; Write-Host "$mode : $done"
+              if ($start -notmatch "`"mode`":`"$mode`"") { throw "$mode : wrong mode" }
+              if ($done -notmatch '"bad":0,') { throw "$mode : bad sectors or no done line" }
+              if ($last -notmatch '"pct":100.00') { throw "$mode : did not reach 100 %" }
+            }
+          } finally {
+            Remove-Item Env:SMARTCHECK_SCAN_MODE -ErrorAction SilentlyContinue
+            "select vdisk file=`"$vhd`"`ndetach vdisk" | Set-Content "$env:RUNNER_TEMP\dp.txt"
+            diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Host
+          }
       # Code signing with PLANET's own certificate (optional). Repository secrets, set by the shop owner:
       #   CODESIGN_PFX       the .pfx file as base64 (one line)
       #   CODESIGN_PASSWORD  the .pfx password
