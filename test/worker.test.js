@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');   // dynamic import() needs file:// URLs on Windows
 
 let sqlite = null;
 try { sqlite = require('node:sqlite'); } catch {}
@@ -26,7 +27,7 @@ function fakeD1() {
   };
 }
 
-async function load() { return (await import(path.join(__dirname, '..', 'cloudflare', 'src', 'worker.js'))).default; }
+async function load() { return (await import(pathToFileURL(path.join(__dirname, '..', 'cloudflare', 'src', 'worker.js')).href)).default; }
 const ctx = () => { const jobs = []; return { jobs, waitUntil: (p) => jobs.push(p) }; };
 const login = (pw, ip = '1.2.3.4') => new Request('https://x.workers.dev/login', { method: 'POST', body: new URLSearchParams({ pw }), headers: { 'cf-connecting-ip': ip } });
 
@@ -103,7 +104,7 @@ async function loadWithTestKey() {
   const src = fs.readFileSync(path.join(__dirname, '..', 'cloudflare', 'src', 'worker.js'), 'utf8').replace(/const PUB = '[^']+'/, `const PUB = '${pub}'`);
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-w-')), 'worker.mjs');
   fs.writeFileSync(file, src);
-  const w = (await import(file)).default;
+  const w = (await import(pathToFileURL(file).href)).default;
   const key = (p) => { const pl = Buffer.from(JSON.stringify({ p: 'smartdisk', n: 'PLANET', ...p })); return pl.toString('base64url') + '.' + crypto.sign(null, pl, privateKey).toString('base64url'); };
   return { w, key };
 }
