@@ -623,6 +623,19 @@ async function setMonitorTask(enabled, opts = {}) {
   });
 }
 
+// Settings (Save / the "start it when ... signs in" button): say so when Windows refuses the task. Without it the
+// background monitor does not start at sign-in, and nobody would notice.
+async function createTaskOrWarn() {
+  const ok = await setMonitorTask(true);
+  if (ok || !app.isPackaged || process.platform !== 'win32') return ok;
+  const o = { type: 'warning', title: 'smartCheck',
+    message: L('背景监控任务设置失败，Windows 没有接受。', 'The background monitor task could not be set up: Windows did not accept it.'),
+    detail: L('Windows 登录时，背景监控可能不会自动启动。可能是杀毒软件挡住了，或者「任务计划程序」服务被关掉。处理好后，到设置里再试一次。',
+      'The background monitor may not start at sign-in. Antivirus software may have blocked it, or the Task Scheduler service may be off. Fix that, then try again in Settings.') };
+  if (win && !win.isDestroyed()) dialog.showMessageBox(win, o); else dialog.showMessageBox(o);
+  return false;
+}
+
 // Digits for wa.me, or '' when the shop turned the button off or left the number empty.
 function whatsappNumber() {
   const st = loadSettings();
@@ -802,7 +815,7 @@ ipcMain.handle('monitor:taskInfo', async () => {
   return { task, user: who.user, admin: who.admin };
 });
 // T6: Settings > "改成这个账号": the background monitor starts for the account signed in now.
-ipcMain.handle('monitor:retarget', async () => { const ok = await setMonitorTask(true); return { ok, task: await queryTaskUser() }; });
+ipcMain.handle('monitor:retarget', async () => { const ok = await createTaskOrWarn(); return { ok, task: await queryTaskUser() }; });
 ipcMain.handle('history:get', () => history.load(historyFile()));
 ipcMain.handle('license:get', () => ({ ...license.status(licenseFile()), remoteUrl: remoteUrl(), builtInUrl: !!REMOTE_URL, last: remoteLast }));
 ipcMain.handle('license:set', (_e, key) => {
@@ -829,7 +842,7 @@ ipcMain.handle('settings:save', (_e, v) => {
     // save (that moved it to whoever was signed in). Settings has a button to move it to the signed-in account.
     (async () => {
       const what = tasks.saveTouchesTask({ on, was, task: on && was ? await queryTaskUser() : undefined });
-      if (what === 'create') await setMonitorTask(true); else if (what === 'delete') await setMonitorTask(false);
+      if (what === 'create') await createTaskOrWarn(); else if (what === 'delete') await setMonitorTask(false);
     })().catch(() => {});
     if (!on) { stopMonitorTimers(); if (tray) { tray.destroy(); tray = null; } }
     delete v.monitorOn;
