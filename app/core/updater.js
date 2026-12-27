@@ -111,7 +111,7 @@ function getUpdater() {
     });
     autoUpdater.on('error', (e) => {
       downloading = false;
-      if (sigRefused) {   // T4
+      if (sigRefused && e && e.code === 'ERR_UPDATER_INVALID_SIGNATURE') {   // T4: not for a later network error
         status('error', { signature: true });
         if (showDialog) { const w = liveWin(); const o = { type: 'warning', title: 'smartCheck', message: SIG_MSG(), detail: sigRefused }; w ? dialog.showMessageBox(w, o) : dialog.showMessageBox(o); }
       } else {
@@ -157,7 +157,9 @@ async function checkUpdate(win, manual) {
     if (downloading) { showDialog = true; status('start'); return { ok: true }; }   // the tray started it meanwhile
     downloading = true; showDialog = true;
     status('start', { version: info.version });
-    u.downloadUpdate().catch(() => { downloading = false; showDialog = false; status('error'); });
+    // The 'error' event above comes first and already showed the reason (it clears downloading). Only report here when it
+    // did not, or "download failed" would replace "not signed correctly" in the sidebar.
+    u.downloadUpdate().catch(() => { if (downloading) { downloading = false; showDialog = false; status('error'); } });
     return { ok: true };
   } catch (e) {
     downloading = false;
